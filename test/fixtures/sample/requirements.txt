@@ -1,0 +1,3 @@
+# Runtime packages
+requests>=2.31
+rich==13.7.0

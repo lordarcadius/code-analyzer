@@ -1,0 +1,115 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Check that package.json has the tag's version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          actual="$(jq -r .version package.json)"
+          [ "$actual" = "$version" ] || { echo "package.json version is $actual, not $version"; exit 1; }
+      - run: bun run typecheck
+      - run: bun test
+      - run: bun run build:all
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/release/
+          if-no-files-found: error
+
+  # Bun signs the cross-compiled darwin-arm64 build ad hoc, but darwin-x64 keeps a stale signature that no longer matches.
+  sign-macos:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+      - name: Sign the macOS builds ad hoc and refresh SHA256SUMS
+        run: |
+          set -eu
+          for target in darwin-x64 darwin-arm64; do
+            dir="$RUNNER_TEMP/$target"
+            mkdir -p "$dir"
+            tar -xzf "release/code-analyzer-$target.tar.gz" -C "$dir"
+            codesign --force --sign - "$dir/code-analyzer"
+            codesign --verify --strict --verbose=2 "$dir/code-analyzer"
+            COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "release/code-analyzer-$target.tar.gz" -C "$dir" code-analyzer
+          done
+          "$RUNNER_TEMP/darwin-arm64/code-analyzer" --version
+          cd release
+          shasum -a 256 code-analyzer-* install.ps1 install.sh > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-signed
+          path: release/
+          if-no-files-found: error
+
+  # Installs through the real installer and runs the binary on each platform before anything is published.
+  smoke:
+    needs: sign-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CODE_ANALYZER_BASE_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-signed
+          path: release
+      - name: Install and run (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory release >/dev/null 2>&1 &
+          sleep 2
+          curl -fsSL "$CODE_ANALYZER_BASE_URL/install.sh" | sh
+          bin="$HOME/.local/bin/code-analyzer"
+          version="$("$bin" --version)"
+          [ "$version" = "${GITHUB_REF_NAME#v}" ] || { echo "installed $version, expected ${GITHUB_REF_NAME#v}"; exit 1; }
+          "$bin" test/fixtures/sample -o report.html --json report.json --no-git
+          grep -q '"name": "sample"' report.json
+      - name: Install and run (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Start-Process python -ArgumentList '-m', 'http.server', '8000', '--bind', '127.0.0.1', '--directory', 'release' -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+          irm "$env:CODE_ANALYZER_BASE_URL/install.ps1" | iex
+          $version = code-analyzer --version
+          if ($version -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw "installed $version, expected $env:GITHUB_REF_NAME" }
+          code-analyzer test/fixtures/sample -o report.html --json report.json --no-git
+          if ($LASTEXITCODE -ne 0) { throw "code-analyzer exited with $LASTEXITCODE" }
+          if (-not (Select-String -Quiet -Path report.json -Pattern '"name": "sample"')) { throw 'report.json does not describe the sample project' }
+
+  publish:
+    needs: smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-signed
+          path: release
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --title "code-analyzer ${GITHUB_REF_NAME#v}" --generate-notes

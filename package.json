@@ -1,0 +1,24 @@
+{
+  "name": "code-analyzer",
+  "version": "0.1.0",
+  "description": "Analyse a folder of source code and write an offline HTML report.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "code-analyzer": "src/cli.ts"
+  },
+  "scripts": {
+    "dev": "bun run src/cli.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build": "bun build src/cli.ts --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile dist/code-analyzer",
+    "build:all": "bun run scripts/build-all.ts"
+  },
+  "dependencies": {
+    "ignore": "^7.0.5"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  }
+}

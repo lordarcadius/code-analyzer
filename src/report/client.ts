@@ -1,0 +1,91 @@
+/** Inline browser script: table sorting and filtering, the directory tree toggles and chart tooltips. */
+export const CLIENT_SCRIPT = String.raw`
+(function () {
+  var tip = document.getElementById("tip");
+  function place(x, y) {
+    var w = tip.offsetWidth, h = tip.offsetHeight;
+    var left = Math.min(x + 12, window.innerWidth - w - 8);
+    var top = y - h - 12 < 8 ? y + 16 : y - h - 12;
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+  }
+  document.addEventListener("mouseover", function (e) {
+    var el = e.target.closest && e.target.closest("[data-tip]");
+    if (!el) { tip.hidden = true; return; }
+    tip.textContent = el.getAttribute("data-tip");
+    tip.hidden = false;
+    place(e.clientX, e.clientY);
+  });
+  document.addEventListener("mousemove", function (e) { if (!tip.hidden) place(e.clientX, e.clientY); });
+  document.addEventListener("focusin", function (e) {
+    var el = e.target.closest && e.target.closest("[data-tip]");
+    if (!el) { tip.hidden = true; return; }
+    var r = el.getBoundingClientRect();
+    tip.textContent = el.getAttribute("data-tip");
+    tip.hidden = false;
+    place(r.left + r.width / 2, r.top);
+  });
+  document.addEventListener("focusout", function () { tip.hidden = true; });
+
+  document.querySelectorAll("table.sortable").forEach(function (table) {
+    var heads = table.tHead.rows[0].cells;
+    Array.prototype.forEach.call(heads, function (th, col) {
+      var btn = th.querySelector("button");
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        var dir = th.getAttribute("aria-sort") === "descending" ? "ascending" : "descending";
+        Array.prototype.forEach.call(heads, function (h) { h.removeAttribute("aria-sort"); });
+        th.setAttribute("aria-sort", dir);
+        var numeric = th.classList.contains("num");
+        var body = table.tBodies[0];
+        var rows = Array.prototype.slice.call(body.rows);
+        rows.sort(function (a, b) {
+          var x = a.cells[col], y = b.cells[col];
+          var r = numeric
+            ? parseFloat(x.getAttribute("data-v")) - parseFloat(y.getAttribute("data-v"))
+            : x.textContent.localeCompare(y.textContent);
+          return dir === "ascending" ? r : -r;
+        });
+        rows.forEach(function (r) { body.appendChild(r); });
+      });
+    });
+  });
+
+  document.querySelectorAll("[data-filter-for]").forEach(function (box) {
+    var table = document.getElementById(box.getAttribute("data-filter-for"));
+    var text = box.querySelector("input");
+    var lang = box.querySelector("select");
+    function apply() {
+      var q = text ? text.value.trim().toLowerCase() : "";
+      var l = lang ? lang.value : "";
+      Array.prototype.forEach.call(table.tBodies[0].rows, function (row) {
+        var ok = (!q || row.textContent.toLowerCase().indexOf(q) >= 0) && (!l || row.getAttribute("data-lang") === l);
+        row.hidden = !ok;
+      });
+    }
+    if (text) text.addEventListener("input", apply);
+    if (lang) lang.addEventListener("change", apply);
+  });
+
+  var tree = document.getElementById("dir-tree");
+  if (tree) {
+    var refresh = function () {
+      var hiddenBelow = Infinity;
+      Array.prototype.forEach.call(tree.tBodies[0].rows, function (row) {
+        var depth = Number(row.getAttribute("data-depth"));
+        if (depth > hiddenBelow) { row.hidden = true; return; }
+        hiddenBelow = Infinity;
+        row.hidden = false;
+        var btn = row.querySelector("button.toggle");
+        if (btn && btn.getAttribute("aria-expanded") === "false") hiddenBelow = depth;
+      });
+    };
+    tree.addEventListener("click", function (e) {
+      var btn = e.target.closest("button.toggle");
+      if (!btn) return;
+      btn.setAttribute("aria-expanded", btn.getAttribute("aria-expanded") === "true" ? "false" : "true");
+      refresh();
+    });
+  }
+})();
+`;

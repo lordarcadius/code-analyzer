@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Copies the build to the server.
+if [ -z "${HOST:-}" ]; then
+  echo "HOST is not set" >&2
+  exit 1
+fi
+rsync -a dist/ "$HOST:/srv/app" && echo "done"
