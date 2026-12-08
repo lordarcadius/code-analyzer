@@ -78,5 +78,5 @@
   }
 
   Write-Host ''
-  Write-Host 'Try it: cd <project>; code-analyzer --open'
+  Write-Host 'Try it: cd <project>; code-analyzer'
 }

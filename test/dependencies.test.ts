@@ -50,8 +50,6 @@ test("reads every supported manifest and records parse errors", async () => {
   expect(of("android/app/build.gradle.kts")).toEqual([
     ["androidx.core:core-ktx", "1.13.1", "implementation"],
     ["junit:junit", "4.13.2", "testImplementation"],
-    ["libs.compose.bom", "catalog", "implementation"],
-    ["libs.room.compiler", "catalog", "ksp"],
   ]);
   expect(of("android/gradle/libs.versions.toml")).toEqual([
     ["androidx.room:room-compiler", "2.6.1", "library"],

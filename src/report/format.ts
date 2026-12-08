@@ -5,6 +5,11 @@ export function esc(value: string | number): string {
   return String(value).replace(/[&<>"']/g, (ch) => ESCAPES[ch]!);
 }
 
+/** Escapes a path and lets it wrap after each slash. */
+export function pathHtml(path: string): string {
+  return esc(path).replace(/\//g, "/<wbr>");
+}
+
 export function fmt(n: number): string {
   return Math.round(n).toLocaleString("en-US");
 }

@@ -5,16 +5,19 @@ import { parseArgs } from "node:util";
 import pkg from "../package.json";
 import { analyze } from "./analyze";
 import { isSource } from "./aggregate";
+import { defaultReportPath, openInBrowser } from "./output";
 import { fmt, pct } from "./report/format";
 import { renderHtml } from "./report/html";
 
 const USAGE = `Usage: code-analyzer [folder] [options]
 
-Analyses the source code in [folder] (default: the current folder) and writes an offline HTML report.
+Analyses the source code in [folder] (default: the current folder), writes an offline HTML report
+and opens it in your web browser.
 
 Options:
-  -o, --output <file>        Report file (default: ./code-analyzer-report.html)
-      --open                 Open the report in the default browser
+  -o, --output <file>        Report file (default: ~/Documents/CodeAnalyzer/<folder name>.html)
+      --no-open              Do not open the report in a browser
+      --open                 Open the report even when not run in a terminal
       --json <file>          Also write the raw data as JSON
       --exclude <glob>       Leave out matching paths, relative to the folder (repeatable)
       --no-gitignore         Do not follow .gitignore files
@@ -42,6 +45,7 @@ function parse(argv: string[]) {
       options: {
         output: { type: "string", short: "o" },
         open: { type: "boolean" },
+        "no-open": { type: "boolean" },
         json: { type: "string" },
         exclude: { type: "string", multiple: true },
         "no-gitignore": { type: "boolean" },
@@ -60,12 +64,13 @@ function parse(argv: string[]) {
   if (values.help) return { kind: "help" } as const;
   if (values.version) return { kind: "version" } as const;
   if (positionals.length > 1) throw new UsageError("Give at most one folder.");
+  const folder = resolve(positionals[0] ?? ".");
   return {
     kind: "run",
-    folder: resolve(positionals[0] ?? "."),
-    output: resolve(values.output ?? "code-analyzer-report.html"),
+    folder,
+    output: values.output ? resolve(values.output) : defaultReportPath(folder),
     json: values.json ? resolve(values.json) : undefined,
-    open: values.open ?? false,
+    open: !values["no-open"] && (values.open || process.stdout.isTTY === true),
     excludes: values.exclude ?? [],
     useGitignore: !values["no-gitignore"],
     duplicates: !values["no-duplicates"],
@@ -73,17 +78,6 @@ function parse(argv: string[]) {
     gitMaxCommits: positiveInt(values["git-max-commits"], 10000, "--git-max-commits"),
     maxFileSize: positiveInt(values["max-file-size"], 1024, "--max-file-size") * 1024,
   } as const;
-}
-
-async function openInBrowser(path: string): Promise<boolean> {
-  const cmd =
-    process.platform === "darwin" ? ["open", path] : process.platform === "win32" ? ["cmd", "/c", "start", "", path] : ["xdg-open", path];
-  try {
-    const proc = Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
-    return (await proc.exited) === 0;
-  } catch {
-    return false;
-  }
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -125,7 +119,12 @@ async function main(argv: string[]): Promise<number> {
   });
   if (tty) process.stderr.write("\n");
 
-  await Bun.write(opts.output, renderHtml(report));
+  try {
+    await Bun.write(opts.output, renderHtml(report));
+  } catch (err) {
+    console.error(`code-analyzer: could not write the report to ${opts.output}: ${(err as Error).message}. Choose another file with -o.`);
+    return 1;
+  }
   if (opts.json) await Bun.write(opts.json, JSON.stringify(report, null, 2));
 
   const top = report.languages
@@ -138,7 +137,7 @@ async function main(argv: string[]): Promise<number> {
   if (!report.git.ok && opts.git) console.log(`Git insights skipped: ${report.git.reason}`);
   console.log(`Report: ${opts.output}`);
   if (opts.json) console.log(`JSON: ${opts.json}`);
-  if (opts.open && !(await openInBrowser(opts.output))) console.error(`code-analyzer: could not open a browser. Open ${opts.output} yourself.`);
+  if (opts.open && !(await openInBrowser(opts.output))) console.error(`code-analyzer: could not open a browser. Open ${opts.output} in a browser.`);
   return 0;
 }
 

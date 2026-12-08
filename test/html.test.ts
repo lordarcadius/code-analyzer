@@ -8,6 +8,7 @@ afterAll(cleanup);
 
 const EVIL_NAME = "<img src=x onerror=alert(1)>.js";
 let html = "";
+let name = "";
 
 beforeAll(async () => {
   const root = tempDir();
@@ -33,7 +34,17 @@ beforeAll(async () => {
       activeAuthors90: 0,
     },
   };
+  name = report.meta.name;
   html = renderHtml(report);
+});
+
+test("names the project in the title and the heading", () => {
+  expect(html).toContain(`<title>${name}: code report</title>`);
+  expect(html).toContain(`<h1>${name}</h1>`);
+});
+
+test("says what code, comment and blank lines are", () => {
+  expect(html).toContain("Code lines have code on them, even with a comment after it.");
 });
 
 test("escapes file names, marker text, dependency names and git authors", () => {
@@ -45,7 +56,12 @@ test("escapes file names, marker text, dependency names and git authors", () => 
   expect(html).not.toContain("<b>1</b>");
   expect(html).not.toContain("<b onmouseover");
   expect(html).not.toContain("<i>main</i>");
-  expect(html).toContain("&quot;eve&quot;@x");
+  expect(html).toContain("&lt;b onmouseover=x&gt;Eve&lt;/b&gt;");
+});
+
+test("leaves contributor emails out of the page", () => {
+  expect(html).not.toContain("eve&quot;@x");
+  expect(html).not.toContain('eve"@x');
 });
 
 test("the only script is the fixed client script, with no report data inside it", () => {

@@ -1,7 +1,7 @@
-import { compact, esc, ratio } from "./format";
+import { compact, esc } from "./format";
 
-export const SLOT_COUNT = 5;
-const INSIDE_LABEL_MIN_SHARE = 0.07;
+/** Four house hues, blue, orange, aqua and violet: in any order, magenta lands too close to a neighbour to tell apart. */
+export const SLOT_COUNT = 4;
 const FOCUSABLE_MAX_SLOTS = 40;
 
 export interface Part {
@@ -11,49 +11,46 @@ export interface Part {
   tip: string;
 }
 
-/** Gives the first SLOT_COUNT names fixed colour classes c1..c5; every other name shares "cother". */
+/** Gives the first SLOT_COUNT names fixed colour classes c1..c4; every other name shares "cother". */
 export function colourClasses(names: string[]): (name: string) => string {
   const slots = new Map(names.slice(0, SLOT_COUNT).map((n, i) => [n, `c${i + 1}`]));
   return (name) => slots.get(name) ?? "cother";
 }
 
-export function legend(items: { label: string; cls: string }[]): string {
-  return `<div class="legend">${items.map((i) => `<span><span class="swatch ${i.cls}"></span>${esc(i.label)}</span>`).join("")}</div>`;
+/** Legend entries with an optional figure after the name, printed in ink beside the coloured dot. */
+export function legend(items: { label: string; cls: string; value?: string }[]): string {
+  const entries = items.map((i) => `<span><span class="dot ${i.cls}"></span>${esc(i.label)}${i.value ? `<span class="v">${esc(i.value)}</span>` : ""}</span>`);
+  return `<div class="legend">${entries.join("")}</div>`;
 }
 
-/** Tall bar of one whole split into parts; a part's share is printed inside only when the block is wide enough. */
-export function segmentedBar(parts: Part[], total: number, ariaLabel: string): string {
+/** One bar split into parts of a whole; figures live in the legend and the tooltips, never inside the bar. */
+export function shareBar(parts: Part[], ariaLabel: string): string {
   const blocks = parts
     .filter((p) => p.value > 0)
-    .map((p) => {
-      const share = ratio(p.value, total);
-      const text = share >= INSIDE_LABEL_MIN_SHARE ? `${Math.round(share * 100)}%` : "";
-      return `<div class="${p.cls}" style="flex:${p.value} 1 0" data-tip="${esc(p.tip)}" tabindex="0" aria-label="${esc(p.tip)}">${text}</div>`;
-    })
+    .map((p) => `<div class="${p.cls}" style="flex:${p.value} 1 0" data-tip="${esc(p.tip)}" tabindex="0" aria-label="${esc(p.tip)}"></div>`)
     .join("");
-  return `<div class="segbar" role="img" aria-label="${esc(ariaLabel)}">${blocks}</div>`;
+  return `<div class="share" role="img" aria-label="${esc(ariaLabel)}">${blocks}</div>`;
 }
 
-export function thinBar(parts: Part[]): string {
+export function mixBar(parts: Part[]): string {
   const blocks = parts
     .filter((p) => p.value > 0)
     .map((p) => `<div class="${p.cls}" style="flex:${p.value} 1 0" data-tip="${esc(p.tip)}"></div>`)
     .join("");
-  return `<div class="thinbar">${blocks}</div>`;
+  return `<div class="mix">${blocks}</div>`;
 }
 
-/** Ranked horizontal bars in one hue from a shared baseline, value printed at the tip. */
+/** Ranked bars in one hue: the name and its figure on one line, the bar under them, scaled to the largest value. */
 export function rankedBars(rows: { label: string; value: number; display: string; tip: string }[]): string {
   const max = Math.max(1, ...rows.map((r) => r.value));
   const cells = rows
     .map(
       (r) =>
-        `<div class="name" title="${esc(r.label)}">${esc(r.label)}</div>` +
-        `<div class="track" data-tip="${esc(r.tip)}"><div class="bar" style="width:${((r.value / max) * 100).toFixed(2)}%"></div></div>` +
-        `<div class="val">${esc(r.display)}</div>`,
+        `<div class="hrow" data-tip="${esc(r.tip)}"><div class="hlabel"><span class="name" title="${esc(r.label)}">${esc(r.label)}</span><span class="fig">${esc(r.display)}</span></div>` +
+        `<div class="hbar" style="width:${((r.value / max) * 100).toFixed(2)}%"></div></div>`,
     )
     .join("");
-  return `<div class="bars">${cells}</div>`;
+  return `<div class="hbars">${cells}</div>`;
 }
 
 function niceStep(raw: number): number {
@@ -65,9 +62,9 @@ function niceStep(raw: number): number {
 /**
  * Column chart in one hue with hairline gridlines at round ticks.
  * - The whole slot is the hover target, so thin columns stay easy to hit.
- * - `caps` prints each value on its column; use it only for a few columns.
+ * - A "minor" label hides on phones, so the labels left there do not overlap.
  */
-export function columns(bins: { label: string; value: number; tip: string; showLabel: boolean }[], caps: boolean): string {
+export function columns(bins: { label: string; value: number; tip: string; showLabel: boolean; minor?: boolean }[]): string {
   const max = Math.max(1, ...bins.map((b) => b.value));
   const step = niceStep(max / 4);
   const top = Math.ceil(max / step) * step;
@@ -81,10 +78,9 @@ export function columns(bins: { label: string; value: number; tip: string; showL
     .map((b) => {
       let h = (b.value / top) * 100;
       if (b.value > 0 && h < 0.5) h = 0.5;
-      const cap = caps ? `<span class="cap">${compact(b.value)}</span>` : "";
-      return `<div class="slot" data-tip="${esc(b.tip)}" aria-label="${esc(b.tip)}"${focusable}><div class="col" style="height:${h.toFixed(2)}%">${cap}</div></div>`;
+      return `<div class="slot" data-tip="${esc(b.tip)}" aria-label="${esc(b.tip)}"${focusable}><div class="col" style="height:${h.toFixed(2)}%"></div></div>`;
     })
     .join("");
-  const labels = bins.map((b) => `<span>${b.showLabel ? esc(b.label) : ""}</span>`).join("");
+  const labels = bins.map((b) => (b.showLabel ? `<span${b.minor ? ' class="minor"' : ""}>${esc(b.label)}</span>` : "<span></span>")).join("");
   return `<div class="cols">${grid.join("")}<div class="plot">${slots}</div></div><div class="xlabels">${labels}</div>`;
 }

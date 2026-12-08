@@ -1,4 +1,4 @@
-/** Inline browser script: table sorting and filtering, the directory tree toggles and chart tooltips. */
+/** Inline browser script: table sorting and filtering, the directory tree toggles, chart tooltips and the current-section mark in the nav. */
 export const CLIENT_SCRIPT = String.raw`
 (function () {
   var tip = document.getElementById("tip");
@@ -86,6 +86,23 @@ export const CLIENT_SCRIPT = String.raw`
       btn.setAttribute("aria-expanded", btn.getAttribute("aria-expanded") === "true" ? "false" : "true");
       refresh();
     });
+  }
+
+  var nav = document.querySelector(".side");
+  if (nav && "IntersectionObserver" in window) {
+    var current = null;
+    var mark = function (id) {
+      var link = nav.querySelector('a[href="#' + id + '"]');
+      if (!link || link === current) return;
+      if (current) current.removeAttribute("aria-current");
+      link.setAttribute("aria-current", "location");
+      current = link;
+      if (nav.scrollWidth > nav.clientWidth) nav.scrollLeft = link.offsetLeft - (nav.clientWidth - link.offsetWidth) / 2;
+    };
+    var seen = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) { if (e.isIntersecting) mark(e.target.id); });
+    }, { rootMargin: "-20% 0px -70% 0px" });
+    document.querySelectorAll("main section[id]").forEach(function (s) { seen.observe(s); });
   }
 })();
 `;

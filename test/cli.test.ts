@@ -25,8 +25,8 @@ const RUNNERS: [string, () => string[]][] = [
   ["compiled binary", () => [binary]],
 ];
 
-function run(cmd: string[], args: string[], cwd = ROOT) {
-  const r = Bun.spawnSync([...cmd, ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+function run(cmd: string[], args: string[], cwd = ROOT, env: Record<string, string | undefined> = process.env) {
+  const r = Bun.spawnSync([...cmd, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 }
 
@@ -39,7 +39,9 @@ describe.each(RUNNERS)("%s", (_, cmd) => {
     expect(r.code).toBe(0);
     expect(r.out).toContain(`Report: ${html}`);
     expect(existsSync(html)).toBe(true);
-    expect(await Bun.file(html).text()).toContain("Code report: sample");
+    const page = await Bun.file(html).text();
+    expect(page).toContain("<title>sample: code report</title>");
+    expect(page).toContain("<h1>sample</h1>");
 
     const report = JSON.parse(await Bun.file(json).text()) as Report;
     expect(report.meta.version).toBe(pkg.version);
@@ -66,6 +68,19 @@ describe.each(RUNNERS)("%s", (_, cmd) => {
     expect(r.code).toBe(0);
     const report = JSON.parse(await Bun.file(json).text()) as Report;
     expect(report.meta.name).toBe("sample");
+  });
+
+  test("without -o, writes the report to Documents/CodeAnalyzer and overwrites it on the next run", async () => {
+    const home = tempDir();
+    const env = { ...process.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config") };
+    const report = join(home, "Documents", "CodeAnalyzer", "sample.html");
+    const first = run(cmd(), [FIXTURE, "--no-git"], ROOT, env);
+    expect(first.code).toBe(0);
+    expect(first.out).toContain(`Report: ${report}`);
+    const second = run(cmd(), [FIXTURE, "--no-git", "--no-open"], ROOT, env);
+    expect(second.code).toBe(0);
+    expect(second.out).toContain(`Report: ${report}`);
+    expect(await Bun.file(report).text()).toContain("<h1>sample</h1>");
   });
 
   test("prints the version and help", () => {

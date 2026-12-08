@@ -71,7 +71,7 @@ describe.skipIf(process.platform === "win32")("install.sh", () => {
     const first = await install();
     expect(first.code).toBe(0);
     expect(first.out).toContain(`Installed code-analyzer ${pkg.version} to ${first.bin}`);
-    expect(first.out).toContain("Try it: cd <project> && code-analyzer --open");
+    expect(first.out).toContain("Try it: cd <project> && code-analyzer\n");
     expect(Bun.spawnSync([first.bin, "--version"]).stdout.toString()).toBe(`${pkg.version}\n`);
     expect(await count(join(first.home, rc), EXPORT_LINE)).toBe(1);
 

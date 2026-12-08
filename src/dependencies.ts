@@ -134,8 +134,8 @@ function parsePom(text: string): Parsed[] {
 
 const GRADLE_CONFIG = String.raw`\b(implementation|api|compileOnly|runtimeOnly|kapt|ksp|annotationProcessor|classpath|lintChecks|coreLibraryDesugaring|[a-z][A-Za-z]*(?:Implementation|Api|CompileOnly|RuntimeOnly))`;
 const GRADLE_STRING = new RegExp(`${GRADLE_CONFIG}\\s*\\(?\\s*(?:platform\\(\\s*)?(["'])([^"']+)\\2`, "g");
-const GRADLE_CATALOG = new RegExp(`${GRADLE_CONFIG}\\s*\\(?\\s*(?:platform\\(\\s*)?(libs\\.[\\w.]+)`, "g");
 
+/** Reads "group:artifact:version" strings; `libs.*` references are skipped, as the version catalog lists them. */
 function parseGradle(text: string): Parsed[] {
   const out: Parsed[] = [];
   for (const m of text.matchAll(GRADLE_STRING)) {
@@ -143,7 +143,6 @@ function parseGradle(text: string): Parsed[] {
     if (parts.length < 2) continue;
     out.push({ name: `${parts[0]}:${parts[1]}`, version: parts[2] ?? "", scope: m[1]! });
   }
-  for (const m of text.matchAll(GRADLE_CATALOG)) out.push({ name: m[2]!, version: "catalog", scope: m[1]! });
   return out;
 }
 

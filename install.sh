@@ -116,7 +116,7 @@ main() {
   say "Installed code-analyzer $installed to $target"
   add_to_path "$install_dir"
   say ""
-  say "Try it: cd <project> && code-analyzer --open"
+  say "Try it: cd <project> && code-analyzer"
 }
 
 main "$@"
