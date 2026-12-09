@@ -110,22 +110,30 @@
     if (e.key === "Escape" && document.body.classList.contains("nav-open")) setOpen(false, true);
   });
 
+  // One section shows at a time; the URL hash names it, so links, reload and back/forward open it.
   var where = document.getElementById("where");
-  if ("IntersectionObserver" in window) {
-    var current = null;
-    var mark = function (id) {
-      var link = side.querySelector('a[href="#' + id + '"]');
-      if (!link || link === current) return;
-      if (current) current.removeAttribute("aria-current");
-      link.setAttribute("aria-current", "location");
-      current = link;
-      where.textContent = link.textContent;
-    };
-    var seen = new IntersectionObserver(function (entries) {
-      entries.forEach(function (e) { if (e.isIntersecting) mark(e.target.id); });
-    }, { rootMargin: "-20% 0px -70% 0px" });
-    document.querySelectorAll("main section[id]").forEach(function (s) { seen.observe(s); });
+  var screens = document.querySelectorAll("main > section[id]");
+  var current = null;
+  function show(moveFocus) {
+    var id = location.hash.slice(1);
+    var next = screens[0];
+    Array.prototype.forEach.call(screens, function (s) { if (s.id === id) next = s; });
+    Array.prototype.forEach.call(screens, function (s) { s.classList.toggle("shown", s === next); });
+    if (current) current.removeAttribute("aria-current");
+    current = side.querySelector('a[href="#' + next.id + '"]');
+    current.setAttribute("aria-current", "page");
+    where.textContent = current.textContent;
+    window.scrollTo(0, 0);
+    if (moveFocus) {
+      var heading = next.querySelector("h2");
+      heading.setAttribute("tabindex", "-1");
+      heading.focus({ preventScroll: true });
+    }
   }
+  if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+  document.body.classList.add("screens");
+  show(false);
+  window.addEventListener("hashchange", function () { show(true); });
 
   var opened = [];
   window.addEventListener("beforeprint", function () {

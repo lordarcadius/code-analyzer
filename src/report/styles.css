@@ -108,8 +108,12 @@ main { padding: 16px 16px 48px; }
 section { margin-top: 40px; scroll-margin-top: 68px; }
 #overview { margin-top: 20px; }
 @media (min-width: 1024px) { section { scroll-margin-top: 16px; } }
+/* One section shows at a time on screen (print gets them all); the large scroll margin makes the browser's jump to #section land at the page top. */
+@media screen { .screens main > section { margin-top: 20px; scroll-margin-top: 100vh; } .screens main > section:not(.shown) { display: none; } }
 .section-head { display: flex; align-items: flex-start; gap: 10px; margin-bottom: 12px; }
 .section-head h2 { margin: 5px 0 0; font-size: 15px; line-height: 22px; font-weight: 600; }
+/* A heading takes focus on a switch only to move the reading place; it is not a control. */
+main h2[tabindex="-1"]:focus { outline: none; }
 .section-head p { margin: 2px 0 0; color: var(--ink-dim); max-width: 78ch; }
 .stack { display: grid; gap: 16px; min-width: 0; }
 .grid2 { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }

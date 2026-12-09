@@ -1751,6 +1751,26 @@ mod tests {
     }
 
     #[test]
+    fn every_section_has_a_sidebar_link_and_every_page_link_opens_a_section() {
+        let (html, _) = render();
+        let ids = |text: &str, pattern: &str| -> Vec<String> {
+            Regex::new(pattern)
+                .unwrap()
+                .captures_iter(text)
+                .map(|c| c[1].to_string())
+                .collect()
+        };
+        let sections = ids(&html, r#"<section id="([^"]+)""#);
+        let nav = &html[html.find(r#"<nav aria-label="Sections">"#).unwrap()..];
+        let nav = &nav[..nav.find("</nav>").unwrap()];
+        let links = r##"<a\b[^>]*\bhref="#([^"]+)""##;
+        assert_eq!(ids(nav, links), sections);
+        for target in ids(&html, links) {
+            assert!(sections.contains(&target), "{target}");
+        }
+    }
+
+    #[test]
     fn names_the_project_in_the_title_and_the_heading() {
         let (html, name) = render();
         assert!(html.contains(&format!("<title>{name}: code report</title>")));
