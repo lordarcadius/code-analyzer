@@ -1498,6 +1498,11 @@ mod tests {
     use crate::types::FileChurn;
 
     const EVIL_NAME: &str = "<img src=x onerror=alert(1)>.js";
+    /// Windows file names cannot hold `<` or `>`, so there the evil name reaches the page only through git churn.
+    #[cfg(windows)]
+    const SOURCE_NAME: &str = "evil.js";
+    #[cfg(not(windows))]
+    const SOURCE_NAME: &str = EVIL_NAME;
 
     fn render() -> (String, String) {
         let root = temp_dir();
@@ -1505,7 +1510,7 @@ mod tests {
             root.path(),
             &[
                 (
-                    EVIL_NAME,
+                    SOURCE_NAME,
                     "// TODO: <script>alert(1)</script>\nconst a = 1;\n",
                 ),
                 (

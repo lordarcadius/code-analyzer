@@ -55,7 +55,7 @@ jobs:
       - name: Check the binary is static and pack it (Linux)
         if: runner.os == 'Linux'
         run: |
-          file "$BIN_DIR/code-analyzer" | tee /dev/stderr | grep -Eq 'static(-pie)? linked'
+          file "$BIN_DIR/code-analyzer" | tee /dev/stderr | grep -Eq 'static(-pie|ally) linked'
           mkdir -p asset
           tar -czf "asset/code-analyzer-${{ matrix.name }}.tar.gz" -C "$BIN_DIR" code-analyzer
       - name: Sign the binary ad hoc and pack it (macOS)

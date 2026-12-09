@@ -218,6 +218,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // `$HOME/...` resolves only against a POSIX home path
     fn reads_xdg_documents_dir_on_linux() {
         let home = linux_home(Some(
             "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n",
