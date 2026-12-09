@@ -17,6 +17,7 @@ fn fixture() -> PathBuf {
 struct Run {
     code: i32,
     out: String,
+    err: String,
 }
 
 fn run_in(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Run {
@@ -29,6 +30,7 @@ fn run_in(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Run {
     Run {
         code: out.status.code().unwrap_or(-1),
         out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
 }
 
@@ -214,4 +216,99 @@ fn exits_1_for_a_missing_folder_and_2_for_bad_usage() {
     assert_eq!(run(&[fixture, fixture]).code, 2);
     assert_eq!(run(&[fixture, "--no-such-flag"]).code, 2);
     assert_eq!(run(&[fixture, "--git-max-commits", "many"]).code, 2);
+}
+
+#[test]
+fn o_dash_writes_the_data_to_stdout_and_the_summary_to_stderr() {
+    let cwd = temp_dir();
+    let fixture = fixture();
+    let r = run_in(
+        cwd.path(),
+        &[
+            fixture.to_str().unwrap(),
+            "--no-git",
+            "--format",
+            "md",
+            "-o",
+            "-",
+        ],
+        &[],
+    );
+    assert_eq!(r.code, 0);
+    assert!(r.out.starts_with("# sample: code report\n"));
+    assert!(!r.out.contains("Analysed"));
+    assert!(r.err.contains("Analysed 11 files"));
+    assert_eq!(fs::read_dir(cwd.path()).unwrap().count(), 0);
+
+    let quiet = run(&[
+        fixture.to_str().unwrap(),
+        "--no-git",
+        "-q",
+        "--json",
+        "-",
+        "--no-open",
+        "-o",
+        cwd.path().join("r.html").to_str().unwrap(),
+    ]);
+    assert_eq!(quiet.code, 0);
+    assert_eq!(quiet.err, "");
+    let report: Value = serde_json::from_str(&quiet.out).expect("only JSON on stdout");
+    assert_eq!(report["schemaVersion"], 2);
+}
+
+#[test]
+fn writes_each_format_from_a_base_name_and_never_counts_its_own_reports() {
+    let project = temp_dir();
+    fs::write(project.path().join("a.ts"), "let a = 1;\n").unwrap();
+    let base = project.path().join("report");
+    let args = [
+        project.path().to_str().unwrap(),
+        "--no-git",
+        "--no-open",
+        "--format",
+        "html,json,md,csv,xlsx,pdf",
+        "-o",
+        base.to_str().unwrap(),
+    ];
+    for _ in 0..2 {
+        let r = run(&args);
+        assert_eq!(r.code, 0);
+        for (label, ext) in [
+            ("Report", "html"),
+            ("JSON", "json"),
+            ("Markdown", "md"),
+            ("CSV", "csv"),
+            ("Excel", "xlsx"),
+            ("PDF", "pdf"),
+        ] {
+            let path = project.path().join(format!("report.{ext}"));
+            assert!(
+                r.out.contains(&format!("{label}: {}", path.display())),
+                "{label}"
+            );
+            assert!(path.is_file());
+        }
+        let report = read_json(&project.path().join("report.json"));
+        assert_eq!(report["totals"]["files"], 1);
+    }
+    let csv = fs::read_to_string(project.path().join("report.csv")).unwrap();
+    assert_eq!(
+        csv,
+        "path,language,kind,code_lines,comment_lines,blank_lines,total_lines,complexity,is_test,commits\r\na.ts,TypeScript,programming,1,0,0,1,0,false,\r\n"
+    );
+    let xlsx = fs::read(project.path().join("report.xlsx")).unwrap();
+    assert!(xlsx.starts_with(b"PK"));
+    assert!(xlsx.windows(15).any(|w| w == b"xl/workbook.xml"));
+    let pdf = fs::read(project.path().join("report.pdf")).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert!(pdf.trim_ascii_end().ends_with(b"%%EOF"));
+}
+
+#[test]
+fn refuses_binary_or_several_formats_on_stdout() {
+    let fixture = fixture();
+    let fixture = fixture.to_str().unwrap();
+    assert_eq!(run(&[fixture, "--format", "html,md", "-o", "-"]).code, 2);
+    assert_eq!(run(&[fixture, "-o", "-", "--json", "-"]).code, 2);
+    assert_eq!(run(&[fixture, "--format", "docx"]).code, 2);
 }

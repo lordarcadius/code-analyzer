@@ -32,6 +32,7 @@ pub fn analyze_dir(root: &Path, configure: impl FnOnce(&mut AnalyzeOptions)) -> 
         git_max_commits: 10000,
         skip_paths: Vec::new(),
         now_ms: None,
+        duplicate_line_budget: crate::duplicates::LINE_BUDGET,
     };
     configure(&mut opts);
     analyze(&opts, None, None).expect("the folder can be analysed")

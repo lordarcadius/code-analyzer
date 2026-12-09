@@ -128,6 +128,14 @@ jobs:
           [ "$version" = "$EXPECTED_VERSION" ] || { echo "installed $version, expected $EXPECTED_VERSION"; exit 1; }
           "$bin" test/fixtures/sample -o report.html --json report.json --no-git
           grep -q '"name": "sample"' report.json
+          "$bin" test/fixtures/sample --format html,json,md,csv,xlsx,pdf -o out/report --no-git -q
+          grep -q '<!doctype html>' out/report.html
+          grep -q '"name": "sample"' out/report.json
+          head -1 out/report.md | grep -q '^# '
+          head -1 out/report.csv | grep -q '^path,language,'
+          [ "$(head -c 2 out/report.xlsx)" = "PK" ] || { echo "out/report.xlsx is not an xlsx file"; exit 1; }
+          [ "$(head -c 4 out/report.pdf)" = "%PDF" ] || { echo "out/report.pdf is not a PDF"; exit 1; }
+          "$bin" test/fixtures/sample --format json -o - -q --no-git | grep -q '"schemaVersion": 2'
       - name: Install and run (Windows)
         if: runner.os == 'Windows'
         shell: powershell
@@ -140,6 +148,19 @@ jobs:
           code-analyzer test/fixtures/sample -o report.html --json report.json --no-git
           if ($LASTEXITCODE -ne 0) { throw "code-analyzer exited with $LASTEXITCODE" }
           if (-not (Select-String -Quiet -Path report.json -Pattern '"name": "sample"')) { throw 'report.json does not describe the sample project' }
+          code-analyzer test/fixtures/sample --format html,json,md,csv,xlsx,pdf -o out/report --no-git -q
+          if ($LASTEXITCODE -ne 0) { throw "code-analyzer exited with $LASTEXITCODE" }
+          if (-not (Select-String -Quiet -SimpleMatch -Path out/report.html -Pattern '<!doctype html>')) { throw 'out/report.html is not the HTML report' }
+          if (-not (Select-String -Quiet -Path out/report.json -Pattern '"name": "sample"')) { throw 'out/report.json does not describe the sample project' }
+          if ((Get-Content -TotalCount 1 out/report.md) -notmatch '^# ') { throw 'out/report.md has no title' }
+          if ((Get-Content -TotalCount 1 out/report.csv) -notmatch '^path,language,') { throw 'out/report.csv has no header' }
+          $xlsx = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD\out\report.xlsx"), 0, 2)
+          if ($xlsx -ne 'PK') { throw 'out/report.xlsx is not an xlsx file' }
+          $pdf = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("$PWD\out\report.pdf"), 0, 4)
+          if ($pdf -ne '%PDF') { throw 'out/report.pdf is not a PDF' }
+          $json = code-analyzer test/fixtures/sample --format json -o - -q --no-git | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "code-analyzer exited with $LASTEXITCODE" }
+          if ($json -notmatch '"schemaVersion": 2') { throw 'the JSON on standard output has no schemaVersion 2' }
 
   # Publishes the tested files as a GitHub release; only a tag push gets here.
   publish:

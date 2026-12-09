@@ -862,6 +862,7 @@ mod tests {
             .map(|(rel, _)| WalkedFile {
                 rel: rel.to_string(),
                 abs: root.path().join(rel),
+                generated: None,
             })
             .collect();
         read_dependencies(&walked)
