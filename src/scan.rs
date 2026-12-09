@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -34,6 +35,20 @@ pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     "DerivedData",
     ".dart_tool",
     ".cxx",
+    "generated",
+    "__generated__",
+    "__snapshots__",
+    ".svelte-kit",
+    ".turbo",
+    ".angular",
+    ".expo",
+    ".kotlin",
+    ".fvm",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".terraform",
 ];
 
 const LOCKFILES: &[&str] = &[
@@ -62,11 +77,36 @@ static GENERATED_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"@generated|(?-u:\b)DO NOT (EDIT|MODIFY)(?-u:\b)|(?-u:\b)([Aa]uto-?generated|AUTO-?GENERATED)(?-u:\b)").unwrap()
 });
 static MINIFIED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[.-]min\.(js|css)$").unwrap());
+static GENERATED_NAMES: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+    [
+        (r"\.(g|freezed|gr|mocks)\.dart$", "generated Dart code"),
+        (
+            r"\.pb\.|\.pb(enum|json)\.dart$|_pb2(_grpc)?\.pyi?$",
+            "protobuf output",
+        ),
+        (
+            r"\.generated\.[^.]+$|(?i:\.designer\.cs)$",
+            "generated file name",
+        ),
+        (r"\.(js|mjs|cjs|css|ts)\.map$", "source map"),
+        (r"\.snap$", "test snapshot"),
+    ]
+    .map(|(pattern, reason)| (Regex::new(pattern).unwrap(), reason))
+});
 static TEST_DIR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)(tests?|__tests__|androidTest)/").unwrap());
 static TEST_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\.(test|spec)\.[^/]+|_test\.(go|py)|Tests?\.(java|kt|kts|swift|cs|scala|groovy)|_spec\.rb)$|(^|/)test_[^/]+\.py$").unwrap()
 });
+
+const ASSET_EXTENSIONS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".icns", ".tif", ".tiff",
+    ".heic", ".psd", ".ai", ".eps", ".ttf", ".otf", ".woff", ".woff2", ".eot", ".mp3", ".wav",
+    ".ogg", ".oga", ".flac", ".aac", ".m4a", ".opus", ".mp4", ".m4v", ".mov", ".webm", ".mkv",
+    ".avi", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".tar", ".jar", ".aar",
+    ".apk", ".aab", ".ipa", ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt",
+    ".ods", ".odp",
+];
 
 const MAX_AVERAGE_LINE: f64 = 500.0;
 const BINARY_SNIFF_BYTES: usize = 8000;
@@ -99,6 +139,8 @@ impl Exclude {
 pub struct WalkedFile {
     pub rel: String,
     pub abs: PathBuf,
+    /// Why `.gitattributes` marks the file generated or vendored.
+    pub generated: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -112,40 +154,228 @@ pub struct WalkResult {
 }
 
 struct IgnoreLevel {
+    /// The folder holding the rules, relative to the scanned folder; empty for the scanned folder and the levels above it.
     base: String,
+    /// The scanned folder, relative to a level above it; empty for the levels inside.
+    prefix: String,
     rules: Gitignore,
 }
 
+/// `rel` relative to the folder `base`, both relative to the scanned folder.
+fn local<'a>(base: &str, rel: &'a str) -> &'a str {
+    if base.is_empty() {
+        rel
+    } else {
+        &rel[base.len() + 1..]
+    }
+}
+
 /// One `.gitignore` as the `ignore` npm package tests a path: a parent folder that is ignored decides first, then the last matching rule.
-fn test_level(rules: &Gitignore, local: &str, is_dir: bool) -> Match<()> {
-    for (i, _) in local.match_indices('/') {
-        if rules.matched(&local[..i], true).is_ignore() {
+/// Parent folders that end at or before byte `from` are not tested, so the scanned folder and its parents are never ignored.
+fn test_level(rules: &Gitignore, path: &str, is_dir: bool, from: usize) -> Match<()> {
+    for (i, _) in path.match_indices('/').filter(|&(i, _)| i > from) {
+        if rules.matched(&path[..i], true).is_ignore() {
             return Match::Ignore(());
         }
     }
-    match rules.matched(local, is_dir) {
+    match rules.matched(path, is_dir) {
         Match::Ignore(_) => Match::Ignore(()),
         Match::Whitelist(_) => Match::Whitelist(()),
         Match::None => Match::None,
     }
 }
 
-/// Applies each `.gitignore` from the root down; a deeper file can re-include what a shallower one ignored.
+/// Applies each level from the lowest priority up; a later level can re-include what an earlier one ignored.
 fn is_ignored(levels: &[IgnoreLevel], rel: &str, is_dir: bool) -> bool {
     let mut ignored = false;
     for level in levels {
-        let local = if level.base.is_empty() {
-            rel
+        let local = local(&level.base, rel);
+        let found = if level.prefix.is_empty() {
+            test_level(&level.rules, local, is_dir, 0)
         } else {
-            &rel[level.base.len() + 1..]
+            let path = format!("{}/{local}", level.prefix);
+            test_level(&level.rules, &path, is_dir, level.prefix.len())
         };
-        match test_level(&level.rules, local, is_dir) {
+        match found {
             Match::Ignore(_) => ignored = true,
             Match::Whitelist(_) => ignored = false,
             Match::None => {}
         }
     }
     ignored
+}
+
+/// The global excludes file: `core.excludesFile`, else `$XDG_CONFIG_HOME/git/ignore` or `~/.config/git/ignore`.
+fn excludes_file(top: &Path) -> Option<PathBuf> {
+    match crate::git::git(top, &["config", "--path", "--get", "core.excludesFile"]) {
+        Ok((true, out)) => Some(top.join(out.trim_end_matches(['\n', '\r']))),
+        _ => {
+            let config = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|home| home.join(".config")))?;
+            Some(config.join("git").join("ignore"))
+        }
+    }
+}
+
+/// The git folder of the work tree at `top`; a `.git` file points to it, and a linked work tree shares its `info` folder.
+fn git_dir(top: &Path) -> Option<PathBuf> {
+    let dot = top.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let text = fs::read_to_string(&dot).ok()?;
+    let dir = top.join(text.strip_prefix("gitdir:")?.trim());
+    Some(match fs::read_to_string(dir.join("commondir")) {
+        Ok(common) => dir.join(common.trim()),
+        Err(_) => dir,
+    })
+}
+
+/// The work tree root holding the scanned folder, and the folders from it down to the scanned folder's parent.
+fn repo_parents(root: &Path) -> Option<(&Path, Vec<&Path>)> {
+    let top = root.ancestors().find(|dir| dir.join(".git").exists())?;
+    let mut parents: Vec<&Path> = root
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(top))
+        .collect();
+    parents.reverse();
+    Some((top, parents))
+}
+
+/// The scanned folder relative to `dir`, one of its parents, with `/` between names.
+fn prefix_from(root: &Path, dir: &Path) -> Option<String> {
+    let names: Vec<_> = root
+        .strip_prefix(dir)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    Some(names.join("/"))
+}
+
+/// Ignore rules from outside the scanned folder, lowest priority first.
+/// - The global excludes file, then `.git/info/exclude`, then each `.gitignore` from the repository root down to the folder's parent.
+/// - None when the folder is not in a git work tree, as git does.
+fn parent_levels(root: &Path) -> Vec<IgnoreLevel> {
+    let Some((top, parents)) = repo_parents(root) else {
+        return Vec::new();
+    };
+    let mut sources: Vec<(PathBuf, &Path)> = Vec::new();
+    sources.extend(excludes_file(top).map(|file| (file, top)));
+    sources.extend(git_dir(top).map(|dir| (dir.join("info").join("exclude"), top)));
+    sources.extend(parents.into_iter().map(|dir| (dir.join(".gitignore"), dir)));
+
+    sources
+        .into_iter()
+        .filter_map(|(file, dir)| {
+            let rules = parse_gitignore(&js::decode_text(&fs::read(file).ok()?));
+            if rules.is_empty() {
+                return None;
+            }
+            Some(IgnoreLevel {
+                base: String::new(),
+                prefix: prefix_from(root, dir)?,
+                rules,
+            })
+        })
+        .collect()
+}
+
+/// The `.gitattributes` files from the repository root down to the scanned folder's parent; none outside a git work tree.
+fn parent_attrs(root: &Path) -> Vec<AttrLevel> {
+    let Some((_, parents)) = repo_parents(root) else {
+        return Vec::new();
+    };
+    parents
+        .into_iter()
+        .filter_map(|dir| {
+            let text = js::decode_text(&fs::read(dir.join(".gitattributes")).ok()?);
+            Some(parse_gitattributes("", &prefix_from(root, dir)?, &text))
+        })
+        .collect()
+}
+
+/// The `linguist-generated` and `linguist-vendored` rules of one `.gitattributes`.
+/// A match sets the attribute and a whitelist match unsets it; the last matching line wins, as in git.
+struct AttrLevel {
+    /// As in `IgnoreLevel`.
+    base: String,
+    prefix: String,
+    generated: Gitignore,
+    vendored: Gitignore,
+}
+
+/// Reads the two linguist attributes; `attr` and `attr=true` set one, `-attr`, `!attr` and other values unset it.
+fn parse_gitattributes(base: &str, prefix: &str, text: &str) -> AttrLevel {
+    let mut generated = GitignoreBuilder::new(".");
+    let mut vendored = GitignoreBuilder::new(".");
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(pattern) = words.next().filter(|p| !p.starts_with(['#', '!'])) else {
+            continue;
+        };
+        let pattern = literal_braces(pattern);
+        for attr in words {
+            let (name, set) = match attr.split_once('=') {
+                Some((name, value)) => (name, value == "true"),
+                None => match attr.strip_prefix(['-', '!']) {
+                    Some(name) => (name, false),
+                    None => (attr, true),
+                },
+            };
+            let builder = match name {
+                "linguist-generated" => &mut generated,
+                "linguist-vendored" => &mut vendored,
+                _ => continue,
+            };
+            let line = if set {
+                pattern.clone()
+            } else {
+                format!("!{pattern}")
+            };
+            let _ = builder.add_line(None, &line);
+        }
+    }
+    let build = |b: GitignoreBuilder| b.build().unwrap_or_else(|_| Gitignore::empty());
+    AttrLevel {
+        base: base.to_string(),
+        prefix: prefix.to_string(),
+        generated: build(generated),
+        vendored: build(vendored),
+    }
+}
+
+/// Why the `.gitattributes` files from the root down mark a file generated or vendored.
+fn linguist(levels: &[AttrLevel], rel: &str) -> Option<&'static str> {
+    let (mut generated, mut vendored) = (false, false);
+    for level in levels {
+        let local = local(&level.base, rel);
+        let path = if level.prefix.is_empty() {
+            Cow::Borrowed(local)
+        } else {
+            Cow::Owned(format!("{}/{local}", level.prefix))
+        };
+        for (rules, set) in [
+            (&level.generated, &mut generated),
+            (&level.vendored, &mut vendored),
+        ] {
+            match rules.matched(path.as_ref(), false) {
+                Match::Ignore(_) => *set = true,
+                Match::Whitelist(_) => *set = false,
+                Match::None => {}
+            }
+        }
+    }
+    if generated {
+        Some("linguist-generated in .gitattributes")
+    } else if vendored {
+        Some("linguist-vendored in .gitattributes")
+    } else {
+        None
+    }
 }
 
 /// End of the globset character class opening at `open`, or `None` when it is unclosed.
@@ -229,6 +459,7 @@ struct Walker<'a> {
     skip: HashSet<&'a Path>,
     result: WalkResult,
     levels: Vec<IgnoreLevel>,
+    attrs: Vec<AttrLevel>,
 }
 
 impl Walker<'_> {
@@ -270,8 +501,18 @@ impl Walker<'_> {
             );
             self.levels.push(IgnoreLevel {
                 base: rel_dir.to_string(),
+                prefix: String::new(),
                 rules: parse_gitignore(&text),
             });
+        }
+        let attributes = entries
+            .iter()
+            .any(|(name, _, t)| name == ".gitattributes" && t.is_file())
+            .then(|| fs::read(abs_dir.join(".gitattributes")).ok())
+            .flatten();
+        if let Some(bytes) = &attributes {
+            self.attrs
+                .push(parse_gitattributes(rel_dir, "", &js::decode_text(bytes)));
         }
 
         for (name, abs, file_type) in entries {
@@ -308,7 +549,12 @@ impl Walker<'_> {
                 } else if is_ignored(&self.levels, &rel, false) {
                     self.result.gitignored_files += 1;
                 } else {
-                    self.result.files.push(WalkedFile { rel, abs });
+                    let generated = linguist(&self.attrs, &rel);
+                    self.result.files.push(WalkedFile {
+                        rel,
+                        abs,
+                        generated,
+                    });
                 }
             }
         }
@@ -316,11 +562,15 @@ impl Walker<'_> {
         if pushed {
             self.levels.pop();
         }
+        if attributes.is_some() {
+            self.attrs.pop();
+        }
         Ok(())
     }
 }
 
 /// Walks the folder without following symlinks, skipping excluded and ignored paths. Paths are POSIX and relative to the root.
+/// With `use_gitignore`, the rules of the git repository around the folder apply too.
 pub fn walk(
     root: &Path,
     use_gitignore: bool,
@@ -332,7 +582,12 @@ pub fn walk(
         excludes: excludes.iter().map(|p| Exclude::new(p)).collect(),
         skip: skip_paths.iter().map(PathBuf::as_path).collect(),
         result: WalkResult::default(),
-        levels: Vec::new(),
+        levels: if use_gitignore {
+            parent_levels(root)
+        } else {
+            Vec::new()
+        },
+        attrs: parent_attrs(root),
     };
     walker.visit(root, "")?;
     Ok(walker.result)
@@ -347,7 +602,10 @@ pub fn generated_by_name(path: &str) -> Option<&'static str> {
     if MINIFIED.is_match(name) {
         return Some("minified");
     }
-    None
+    GENERATED_NAMES
+        .iter()
+        .find(|(pattern, _)| pattern.is_match(name))
+        .map(|(_, reason)| *reason)
 }
 
 /// Reason a file is generated, judged from its content.
@@ -359,6 +617,11 @@ pub fn generated_by_content(lines: &[&str], bytes: usize) -> Option<&'static str
         return Some("very long lines");
     }
     None
+}
+
+/// Images, fonts, media, archives and office documents: files with no code to count. `ext` is lowercase with its dot.
+pub fn is_asset(ext: &str) -> bool {
+    ASSET_EXTENSIONS.contains(&ext)
 }
 
 pub fn is_binary(bytes: &[u8]) -> bool {
@@ -440,6 +703,169 @@ mod tests {
         let r = files(root.path(), true, &[], &[]);
         assert_eq!(rels(&r), [".gitignore", "b.ts", "sub/.gitignore"]);
         assert_eq!(r.gitignored_files, 1);
+    }
+
+    #[test]
+    fn follows_the_ignore_rules_of_the_repository_around_the_folder() {
+        let repo = temp_dir();
+        let elsewhere = temp_dir();
+        let top = repo.path();
+        let global = elsewhere.path().join("ignore");
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "core.excludesFile", global.to_str().unwrap()],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(top)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::write(&global, "*.tmp.ts\n").unwrap();
+        write_tree(
+            top,
+            &[
+                (".gitignore", "*.log\napp/\n"),
+                (".git/info/exclude", "secret.ts\n"),
+                ("app/.gitignore", "!keep.log\n"),
+                ("app/a.ts", "a"),
+                ("app/b.log", "b"),
+                ("app/keep.log", "k"),
+                ("app/secret.ts", "s"),
+                ("app/x.tmp.ts", "x"),
+                ("app/sub/c.ts", "c"),
+                ("top.ts", "t"),
+            ],
+        );
+
+        let app = files(&top.join("app"), true, &[], &[]);
+        assert_eq!(rels(&app), [".gitignore", "a.ts", "keep.log", "sub/c.ts"]);
+        assert_eq!(app.gitignored_files, 3);
+
+        let whole = files(top, true, &[], &[]);
+        assert_eq!(rels(&whole), [".gitignore", "top.ts"]);
+        assert!(whole.excluded_dirs.contains(&ExcludedDir {
+            path: "app".into(),
+            reason: ExcludeReason::Gitignore
+        }));
+
+        let unfiltered = files(&top.join("app"), false, &[], &[]);
+        assert_eq!(unfiltered.files.len(), 7);
+    }
+
+    #[test]
+    fn reads_info_exclude_through_a_git_file() {
+        let root = temp_dir();
+        write_tree(
+            root.path(),
+            &[
+                ("w/.git", "gitdir: ../store/worktrees/w\n"),
+                ("store/worktrees/w/commondir", "../..\n"),
+                ("store/info/exclude", "x.ts\n"),
+                ("w/x.ts", "x"),
+                ("w/y.ts", "y"),
+            ],
+        );
+        let r = files(&root.path().join("w"), true, &[], &[]);
+        assert_eq!(rels(&r), [".git", "y.ts"]);
+    }
+
+    #[test]
+    fn skips_files_gitattributes_marks_generated_or_vendored() {
+        let root = temp_dir();
+        write_tree(
+            root.path(),
+            &[
+                (
+                    ".gitattributes",
+                    "# linguist\napi/** linguist-generated=true\nthird_party/** linguist-vendored\nthird_party/own.ts -linguist-vendored\n",
+                ),
+                ("api/.gitattributes", "keep.ts linguist-generated=false\n"),
+                ("api/client.ts", "const a = 1;\n"),
+                ("api/keep.ts", "const k = 1;\n"),
+                ("third_party/lib.ts", "const l = 1;\n"),
+                ("third_party/own.ts", "const o = 1;\n"),
+                ("src/app.ts", "const p = 1;\n"),
+            ],
+        );
+        let r = analyze_dir(root.path(), |_| {});
+        let counted: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(counted, ["api/keep.ts", "src/app.ts", "third_party/own.ts"]);
+        let skipped: Vec<(&str, &str)> = r
+            .skipped
+            .generated
+            .iter()
+            .map(|g| (g.path.as_str(), g.reason))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                ("api/.gitattributes", "linguist-generated in .gitattributes"),
+                ("api/client.ts", "linguist-generated in .gitattributes"),
+                ("third_party/lib.ts", "linguist-vendored in .gitattributes"),
+            ]
+        );
+    }
+
+    #[test]
+    fn applies_the_gitattributes_of_the_repository_around_the_folder() {
+        let repo = temp_dir();
+        let top = repo.path();
+        write_tree(
+            top,
+            &[
+                (".git/HEAD", "ref: refs/heads/main\n"),
+                (
+                    ".gitattributes",
+                    "app/api/** linguist-generated\n*.gen.ts linguist-generated\n",
+                ),
+                ("app/.gitattributes", "keep.gen.ts -linguist-generated\n"),
+                ("app/api/client.ts", "const c = 1;\n"),
+                ("app/x.gen.ts", "const x = 1;\n"),
+                ("app/keep.gen.ts", "const k = 1;\n"),
+                ("app/a.ts", "const a = 1;\n"),
+            ],
+        );
+        let r = analyze_dir(&top.join("app"), |_| {});
+        let counted: Vec<&str> = r.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(counted, ["a.ts", "keep.gen.ts"]);
+        let skipped: Vec<&str> = r
+            .skipped
+            .generated
+            .iter()
+            .map(|g| g.path.as_str())
+            .collect();
+        assert_eq!(skipped, ["api/client.ts", "x.gen.ts"]);
+    }
+
+    #[test]
+    fn recognises_generated_files_by_name() {
+        for (path, reason) in [
+            ("lib/a.g.dart", Some("generated Dart code")),
+            ("lib/a.freezed.dart", Some("generated Dart code")),
+            ("test/a.mocks.dart", Some("generated Dart code")),
+            ("api/x.pb.go", Some("protobuf output")),
+            ("lib/x.pbjson.dart", Some("protobuf output")),
+            ("x_pb2.py", Some("protobuf output")),
+            ("x_pb2_grpc.py", Some("protobuf output")),
+            ("x_pb2.pyi", Some("protobuf output")),
+            ("Form1.Designer.cs", Some("generated file name")),
+            ("src/types.generated.ts", Some("generated file name")),
+            ("dist/app.js.map", Some("source map")),
+            ("a.test.ts.snap", Some("test snapshot")),
+            ("yarn.lock", Some("lockfile")),
+            ("a.min.js", Some("minified")),
+            ("lib/a.dart", None),
+            ("map.ts", None),
+            ("pb.go", None),
+            ("libc.map", None),
+            ("x.generated.c.template", None),
+            ("designer.ts", None),
+        ] {
+            assert_eq!(generated_by_name(path), reason, "{path}");
+        }
     }
 
     #[test]
@@ -552,6 +978,8 @@ mod tests {
                 ("node_modules/x.js", "x"),
                 ("app/build/y.js", "y"),
                 ("src/z.ts", "z"),
+                ("src/generated/g.ts", "g"),
+                (".turbo/t.json", "t"),
                 (".git/config", "c"),
             ],
         );
@@ -559,7 +987,16 @@ mod tests {
         assert_eq!(rels(&r), ["src/z.ts"]);
         let mut dirs: Vec<&str> = r.excluded_dirs.iter().map(|d| d.path.as_str()).collect();
         dirs.sort();
-        assert_eq!(dirs, [".git", "app/build", "node_modules"]);
+        assert_eq!(
+            dirs,
+            [
+                ".git",
+                ".turbo",
+                "app/build",
+                "node_modules",
+                "src/generated"
+            ]
+        );
         assert!(
             r.excluded_dirs
                 .iter()
@@ -700,7 +1137,14 @@ mod tests {
             .iter()
             .map(|u| (u.extension.as_str(), u.files))
             .collect();
-        assert_eq!(unrecognised, [(".png", 1), ("(no extension)", 1)]);
+        assert_eq!(unrecognised, [("(no extension)", 1)]);
+        let assets: Vec<(&str, u64)> = r
+            .skipped
+            .assets
+            .iter()
+            .map(|u| (u.extension.as_str(), u.files))
+            .collect();
+        assert_eq!(assets, [(".png", 1)]);
     }
 
     #[test]

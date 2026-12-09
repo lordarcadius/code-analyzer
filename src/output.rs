@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use regex::Regex;
 
+use crate::export::Format;
 use crate::js;
 
 /// The person's Documents folder.
@@ -40,8 +41,8 @@ pub fn documents_dir(home: &Path, platform: &str, xdg_config_home: Option<&str>)
     }
 }
 
-/// The folder's name made safe as a file name on every system.
-pub fn report_file_name(folder: &Path) -> String {
+/// The folder's name made safe as a file name on every system, with the format's extension.
+pub fn report_file_name(folder: &Path, extension: &str) -> String {
     let name: String = folder
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -59,17 +60,97 @@ pub fn report_file_name(folder: &Path) -> String {
         })
         .collect();
     let name = name.trim_end_matches(['.', ' ']);
-    format!("{}.html", if name.is_empty() { "project" } else { name })
+    format!(
+        "{}.{extension}",
+        if name.is_empty() { "project" } else { name }
+    )
 }
 
-pub fn default_report_path(folder: &Path) -> std::io::Result<PathBuf> {
+pub fn default_report_path(folder: &Path, extension: &str) -> std::io::Result<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
     js::resolve(
         &documents_dir(&home, std::env::consts::OS, xdg_config_home.as_deref())
             .join("CodeAnalyzer")
-            .join(report_file_name(folder)),
+            .join(report_file_name(folder, extension)),
     )
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Dest {
+    Stdout,
+    File(PathBuf),
+    /// `~/Documents/CodeAnalyzer/<folder name>.<format>`
+    Default,
+}
+
+fn extension_format(path: &str) -> Option<Format> {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(Format::from_name)
+}
+
+/// Where each format goes.
+/// - Formats come from --format, else the extension of -o, else HTML; `--json <file>` adds JSON.
+/// - `-` is standard output, for one text format only.
+/// - With several formats, -o is a base name that each format adds its extension to.
+pub fn plan_outputs(
+    formats: &[Format],
+    output: Option<&str>,
+    json: Option<&str>,
+) -> Result<Vec<(Format, Dest)>, String> {
+    let mut main: Vec<Format> = if formats.is_empty() {
+        vec![output.and_then(extension_format).unwrap_or(Format::Html)]
+    } else {
+        formats.to_vec()
+    };
+    let several = main.len() > 1;
+    if json.is_some() {
+        main.retain(|&f| f != Format::Json);
+    }
+    let mut planned: Vec<(Format, Dest)> = match output {
+        None => main.iter().map(|&f| (f, Dest::Default)).collect(),
+        Some("-") => match main.as_slice() {
+            [] => Vec::new(),
+            [one] if one.is_text() => vec![(*one, Dest::Stdout)],
+            _ => {
+                let text: Vec<&str> = Format::ALL
+                    .iter()
+                    .filter(|f| f.is_text())
+                    .map(|f| f.name())
+                    .collect();
+                return Err(format!(
+                    "-o - writes one text format to standard output: {}.",
+                    text.join(", ")
+                ));
+            }
+        },
+        Some(path) if !several => main.iter().map(|&f| (f, Dest::File(path.into()))).collect(),
+        Some(path) => {
+            let base = match extension_format(path) {
+                Some(f) => &path[..path.len() - f.name().len() - 1],
+                None => path,
+            };
+            main.iter()
+                .map(|&f| (f, Dest::File(format!("{base}.{}", f.name()).into())))
+                .collect()
+        }
+    };
+    if let Some(json) = json {
+        planned.push((
+            Format::Json,
+            if json == "-" {
+                Dest::Stdout
+            } else {
+                Dest::File(json.into())
+            },
+        ));
+    }
+    if planned.iter().filter(|(_, d)| *d == Dest::Stdout).count() > 1 {
+        return Err("Only one output can go to standard output (-).".into());
+    }
+    Ok(planned)
 }
 
 #[derive(Debug, PartialEq)]
@@ -282,8 +363,57 @@ mod tests {
             ("/tmp/name. ", "name.html"),
             ("/", "project.html"),
         ] {
-            assert_eq!(report_file_name(Path::new(folder)), name);
+            assert_eq!(report_file_name(Path::new(folder), "html"), name);
         }
+    }
+
+    #[test]
+    fn plans_outputs_from_format_output_and_json() {
+        use Dest::{Default, File, Stdout};
+        use Format::{Csv, Html, Json, Md};
+        let file = |p: &str| File(PathBuf::from(p));
+        let plan = |formats: &[Format], output: Option<&str>, json: Option<&str>| {
+            plan_outputs(formats, output, json)
+        };
+        assert_eq!(plan(&[], None, None), Ok(vec![(Html, Default)]));
+        assert_eq!(plan(&[], Some("r.md"), None), Ok(vec![(Md, file("r.md"))]));
+        assert_eq!(
+            plan(&[], Some("r.txt"), None),
+            Ok(vec![(Html, file("r.txt"))])
+        );
+        assert_eq!(plan(&[], Some("-"), None), Ok(vec![(Html, Stdout)]));
+        assert_eq!(plan(&[Json], Some("-"), None), Ok(vec![(Json, Stdout)]));
+        assert_eq!(
+            plan(&[Html, Csv], Some("out/r.html"), None),
+            Ok(vec![(Html, file("out/r.html")), (Csv, file("out/r.csv"))])
+        );
+        assert_eq!(
+            plan(&[Html, Md], Some("out/r"), None),
+            Ok(vec![(Html, file("out/r.html")), (Md, file("out/r.md"))])
+        );
+        assert_eq!(
+            plan(&[Md, Json], None, None),
+            Ok(vec![(Md, Default), (Json, Default)])
+        );
+        assert_eq!(
+            plan(&[], None, Some("d.json")),
+            Ok(vec![(Html, Default), (Json, file("d.json"))])
+        );
+        assert_eq!(
+            plan(&[Html, Json], Some("r.html"), Some("-")),
+            Ok(vec![(Html, file("r.html")), (Json, Stdout)])
+        );
+        assert_eq!(
+            plan(&[Json], Some("-"), Some("d.json")),
+            Ok(vec![(Json, file("d.json"))])
+        );
+        assert!(plan(&[Html, Md], Some("-"), None).is_err());
+        assert!(plan(&[Format::Xlsx], Some("-"), None).is_err());
+        assert!(plan(&[], Some("-"), None).is_ok());
+        assert_eq!(
+            plan(&[], Some("-"), Some("-")),
+            Err("Only one output can go to standard output (-).".into())
+        );
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

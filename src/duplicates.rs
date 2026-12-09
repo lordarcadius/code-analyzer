@@ -1,7 +1,7 @@
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 use regex::Regex;
 use xxhash_rust::xxh32::xxh32;
 
@@ -11,6 +11,8 @@ use crate::types::{DuplicateBlock, DuplicateLocation, IdenticalGroup};
 
 pub const WINDOW: usize = 6;
 const MIN_IDENTICAL_CODE: u64 = 3;
+/// Code lines the repeated-block search holds at most: about 20 bytes each, so near 1 GB.
+pub const LINE_BUDGET: u64 = 50_000_000;
 
 static IMPORT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     let s = js::SPACE_CHARS;
@@ -49,6 +51,12 @@ pub fn fingerprint(path: &str, lines: &[&str], kinds: &[u8]) -> Fingerprint {
         fp.line_nos.push(i as u32 + 1);
     }
     fp
+}
+
+impl Fingerprint {
+    pub fn lines(&self) -> u64 {
+        self.a.len() as u64
+    }
 }
 
 fn window_hash(fp: &Fingerprint, start: usize) -> u64 {
@@ -110,13 +118,17 @@ pub fn find_duplicates(fps: &[&Fingerprint]) -> Found {
             all.push(window_hash(fp, i));
         }
     }
-    all.sort_unstable();
-    let repeated: HashSet<u64> = all
-        .windows(2)
-        .filter(|w| w[0] == w[1])
-        .map(|w| w[0])
-        .collect();
-    drop(all);
+    all.par_sort_unstable();
+    let mut kept = 0;
+    for i in 1..all.len() {
+        if all[i] == all[i - 1] && (kept == 0 || all[kept - 1] != all[i]) {
+            all[kept] = all[i];
+            kept += 1;
+        }
+    }
+    all.truncate(kept);
+    all.shrink_to_fit();
+    let repeated = all;
 
     let mut duplicated_lines = 0u64;
     let mut runs: IndexMap<u64, Vec<(u64, DuplicateLocation)>> = IndexMap::new();
@@ -139,7 +151,7 @@ pub fn find_duplicates(fps: &[&Fingerprint]) -> Found {
         };
         for i in 0..=fp.a.len() - WINDOW {
             let h = window_hash(fp, i);
-            if repeated.contains(&h) {
+            if repeated.binary_search(&h).is_ok() {
                 if run.is_none() {
                     run = Some((i, h));
                 }
@@ -315,8 +327,33 @@ mod tests {
                     paths: vec!["c.ts".into(), "copy/c.ts".into()]
                 }],
                 searched: false,
+                reason: Some("turned off with --no-duplicates".into()),
             }
         );
+    }
+
+    #[test]
+    fn skips_the_block_search_over_the_line_budget_but_still_finds_identical_files() {
+        let root = temp_dir();
+        let text = format!("{}\ndone(alpha, beta);\n", BLOCK.join("\n"));
+        write_tree(
+            root.path(),
+            &[
+                ("a.ts", &format!("start();\n{text}")),
+                ("b.ts", &text),
+                ("copy/b.ts", &text),
+            ],
+        );
+        let at = analyze_dir(root.path(), |o| o.duplicate_line_budget = 22);
+        assert!(at.duplication.searched);
+        let over = analyze_dir(root.path(), |o| o.duplicate_line_budget = 21);
+        assert!(!over.duplication.searched);
+        assert_eq!(over.duplication.analysed_lines, 0);
+        assert_eq!(
+            over.duplication.reason.as_deref(),
+            Some("over 21 code lines to compare; leave folders out with --exclude")
+        );
+        assert_eq!(over.duplication.identical_groups.len(), 1);
     }
 
     #[test]

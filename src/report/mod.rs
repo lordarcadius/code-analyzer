@@ -1,5 +1,6 @@
 mod charts;
 pub mod format;
+mod icons;
 
 use indexmap::IndexMap;
 
@@ -8,29 +9,61 @@ use self::charts::{
     ranked_bars, share_bar,
 };
 use self::format::{bytes, date, esc, fmt, path_html, pct, ratio};
+use self::icons::{icon, sprite};
 use crate::js;
 use crate::types::{
     Category, Contributor, DirNode, DuplicateLocation, ExcludeReason, ExcludedDir, GitResult,
-    GitStats, LanguageStats, MarkerKind, MonthCount, Report, TestRow,
+    GitStats, LanguageStats, MarkerKind, MonthCount, Report, Severity, TestRow,
 };
 
 const STYLES: &str = include_str!("styles.css");
 pub const CLIENT_SCRIPT: &str = include_str!("client.js");
 
-const MAX_FILE_ROWS: usize = 5000;
-const MAX_MARKER_ROWS: usize = 1000;
-const MAX_DEPENDENCY_ROWS: usize = 2000;
+const MAX_FILE_ROWS: usize = 500;
+const MAX_MARKER_ROWS: usize = 300;
+const MAX_DEPENDENCY_ROWS: usize = 500;
 const MAX_LIST_ROWS: usize = 200;
-const MAX_TREE_ROWS: usize = 2000;
+const MAX_TREE_ROWS: usize = 800;
 const MAX_TREE_CHILDREN: usize = 25;
 const MAX_DUPLICATE_ROWS: usize = 20;
 const DUPLICATE_PATHS_SHOWN: usize = 3;
 const TOP_ROWS: usize = 10;
 const SHORT_HISTORY_MONTHS: usize = 18;
 
-const CODE_HINT: &str =
-    "Lines with code on them, including a line with code and a comment after it.";
-const TOTAL_HINT: &str = "Code, comment-only and blank lines added up.";
+const LINES_CAPTION: &str = "<b>Code lines</b> have code on them, even with a comment after it. <b>Total lines</b> also count comment-only and blank lines.";
+const FULL_FILES: &str = "For every file, use --format xlsx, csv or json.";
+const FULL_LIST: &str = "For the full list, use --format xlsx or json.";
+
+/// Each section's id (also its icon), nav label, heading and hue, in page order.
+const SECTIONS: [(&str, &str, &str, &str); 11] = [
+    ("overview", "Overview", "Overview", "blue"),
+    ("languages", "Languages", "Languages", "cyan"),
+    ("folders", "Folders", "Folders", "teal"),
+    ("files", "Files", "Files", "slate"),
+    ("complexity", "Complexity", "Complexity", "orange"),
+    ("tests", "Tests", "Tests", "emerald"),
+    ("duplication", "Duplication", "Duplication", "rose"),
+    ("todos", "TODOs", "TODO and FIXME notes", "amber"),
+    ("dependencies", "Dependencies", "Dependencies", "lime"),
+    ("git", "Git", "Git history", "blue"),
+    ("skipped", "Skipped", "Skipped", "slate"),
+];
+
+fn section_info(id: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    *SECTIONS
+        .iter()
+        .find(|s| s.0 == id)
+        .expect("every section is listed in SECTIONS")
+}
+
+/// An icon on a soft tile of its hue; `small` for nav items and stat tiles.
+fn itile(icon_id: &str, hue: &str, small: bool) -> String {
+    format!(
+        r#"<span class="itile{} hue-{hue}">{}</span>"#,
+        if small { " sm" } else { "" },
+        icon(icon_id)
+    )
+}
 
 type CellFn<'a, T> = Box<dyn Fn(&T) -> String + 'a>;
 type SortFn<'a, T> = Box<dyn Fn(&T) -> f64 + 'a>;
@@ -39,8 +72,8 @@ struct Column<'a, T> {
     label: &'static str,
     num: bool,
     cls: &'static str,
-    /// Shown as the header's tooltip.
-    hint: Option<&'static str>,
+    /// Hidden on phones.
+    opt: bool,
     /// Cell markup; text columns escape their text when added.
     html: CellFn<'a, T>,
     /// Sort value for numeric columns.
@@ -74,7 +107,6 @@ impl<'a, T> Table<'a, T> {
         label: &'static str,
         num: bool,
         cls: &'static str,
-        hint: Option<&'static str>,
         html: CellFn<'a, T>,
         sort: Option<SortFn<'a, T>>,
     ) -> Self {
@@ -82,24 +114,26 @@ impl<'a, T> Table<'a, T> {
             label,
             num,
             cls,
-            hint,
+            opt: false,
             html,
             sort,
         });
         self
     }
 
-    fn num(
-        self,
-        label: &'static str,
-        get: impl Fn(&T) -> u64 + Copy + 'a,
-        hint: Option<&'static str>,
-    ) -> Self {
+    /// Hides the last column added on phones.
+    fn opt(mut self) -> Self {
+        if let Some(col) = self.cols.last_mut() {
+            col.opt = true;
+        }
+        self
+    }
+
+    fn num(self, label: &'static str, get: impl Fn(&T) -> u64 + Copy + 'a) -> Self {
         self.column(
             label,
             true,
             "",
-            hint,
             Box::new(move |r| fmt(get(r))),
             Some(Box::new(move |r| get(r) as f64)),
         )
@@ -116,7 +150,6 @@ impl<'a, T> Table<'a, T> {
             label,
             true,
             "",
-            None,
             Box::new(move |r| esc(&text(r))),
             Some(Box::new(sort)),
         )
@@ -128,14 +161,7 @@ impl<'a, T> Table<'a, T> {
         text: impl Fn(&T) -> String + 'a,
         cls: &'static str,
     ) -> Self {
-        self.column(
-            label,
-            false,
-            cls,
-            None,
-            Box::new(move |r| esc(&text(r))),
-            None,
-        )
+        self.column(label, false, cls, Box::new(move |r| esc(&text(r))), None)
     }
 
     fn html(
@@ -144,7 +170,7 @@ impl<'a, T> Table<'a, T> {
         html: impl Fn(&T) -> String + 'a,
         cls: &'static str,
     ) -> Self {
-        self.column(label, false, cls, None, Box::new(html), None)
+        self.column(label, false, cls, Box::new(html), None)
     }
 
     fn path(self, label: &'static str, get: impl Fn(&T) -> String + 'a) -> Self {
@@ -177,10 +203,15 @@ impl<'a, T> Table<'a, T> {
             .cols
             .iter()
             .map(|c| {
-                let mut attrs = String::from(if c.num { r#" class="num""# } else { "" });
-                if let Some(hint) = c.hint {
-                    attrs.push_str(&format!(r#" title="{}""#, esc(hint)));
-                }
+                let classes = join_classes(&[
+                    if c.num { "num" } else { "" },
+                    if c.opt { "opt" } else { "" },
+                ]);
+                let attrs = if classes.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#" class="{classes}""#)
+                };
                 let label = if self.sortable {
                     format!(r#"<button type="button">{}</button>"#, esc(c.label))
                 } else {
@@ -197,7 +228,11 @@ impl<'a, T> Table<'a, T> {
             }
             body.push('>');
             for c in &self.cols {
-                let classes = join_classes(&[if c.num { "num" } else { "" }, c.cls]);
+                let classes = join_classes(&[
+                    if c.num { "num" } else { "" },
+                    c.cls,
+                    if c.opt { "opt" } else { "" },
+                ]);
                 body.push_str("<td");
                 if !classes.is_empty() {
                     body.push_str(&format!(r#" class="{classes}""#));
@@ -246,16 +281,18 @@ fn scroll_x(html: &str) -> String {
     format!(r#"<div class="scroll-x">{html}</div>"#)
 }
 
-/// A page section: a heading on the page ground with at most one short line under it, then its cards.
-fn section(id: &str, title: &str, sub_html: &str, body: &str) -> String {
+/// A page section: its icon tile and heading on the page ground, one plain line on what it shows, then its cards.
+fn section(id: &str, sub_html: &str, body: &str) -> String {
+    let (_, _, heading, hue) = section_info(id);
     let sub = if sub_html.is_empty() {
         String::new()
     } else {
         format!("<p>{sub_html}</p>")
     };
     format!(
-        r#"<section id="{id}" aria-labelledby="{id}-h"><div class="section-head"><h2 id="{id}-h">{}</h2>{sub}</div><div class="stack">{body}</div></section>"#,
-        esc(title)
+        r#"<section id="{id}" aria-labelledby="{id}-h"><div class="section-head">{}<div><h2 id="{id}-h">{}</h2>{sub}</div></div><div class="stack">{body}</div></section>"#,
+        itile(id, hue, false),
+        esc(heading)
     )
 }
 
@@ -278,14 +315,16 @@ fn card(title: &str, body: &str, meta_html: &str) -> String {
     format!(r#"<div class="card">{head}{body}</div>"#)
 }
 
-fn tile(label: &str, value: &str, note: &str) -> String {
+/// A stat tile: `look` is the icon and hue of what it counts.
+fn tile(look: (&str, &str), label: &str, value: &str, note: &str) -> String {
     let note = if note.is_empty() {
         String::new()
     } else {
         format!(r#"<div class="note">{}</div>"#, esc(note))
     };
     format!(
-        r#"<div class="tile"><div class="label">{}</div><div class="value" title="{value}">{value}</div>{note}</div>"#,
+        r#"<div class="tile"><div class="label">{}<span>{}</span></div><div class="value" title="{value}">{value}</div>{note}</div>"#,
+        itile(look.0, look.1, true),
         esc(label),
         value = esc(value)
     )
@@ -349,9 +388,15 @@ fn unrecognised_files(r: &Report) -> u64 {
     r.skipped.unrecognised.iter().map(|u| u.files).sum()
 }
 
+fn asset_files(r: &Report) -> u64 {
+    r.skipped.assets.iter().map(|u| u.files).sum()
+}
+
 fn skipped_files(r: &Report) -> u64 {
     let s = &r.skipped;
-    (s.binary.len() + s.too_large.len() + s.generated.len()) as u64 + unrecognised_files(r)
+    (s.binary.len() + s.too_large.len() + s.generated.len()) as u64
+        + unrecognised_files(r)
+        + asset_files(r)
 }
 
 fn header(r: &Report) -> String {
@@ -379,27 +424,81 @@ fn header(r: &Report) -> String {
     )
 }
 
-fn nav(r: &Report) -> String {
-    let items = [
-        ("overview", "Overview"),
-        ("languages", "Languages"),
-        ("folders", "Folders"),
-        ("files", "Files"),
-        ("complexity", "Complexity"),
-        ("tests", "Tests"),
-        ("duplication", "Duplication"),
-        ("todos", "TODOs"),
-        ("dependencies", "Dependencies"),
-        ("git", "Git"),
-        ("skipped", "Skipped"),
-    ];
-    let links: String = items
+/// The section list: a sidebar from 1024px, a sheet the top bar's menu button opens below it.
+fn sidebar(r: &Report) -> String {
+    let links: String = SECTIONS
         .iter()
-        .map(|(id, label)| format!(r##"<li><a href="#{id}">{}</a></li>"##, esc(label)))
+        .map(|(id, label, _, hue)| {
+            format!(
+                r##"<li><a href="#{id}">{}{}</a></li>"##,
+                itile(id, hue, true),
+                esc(label)
+            )
+        })
         .collect();
     let name = esc(&r.meta.name);
     format!(
-        r#"<nav class="side" aria-label="Sections"><div class="brand"><span class="brand-name" title="{name}">{name}</span><span class="brand-tag">Code report</span></div><ul>{links}</ul></nav>"#
+        r#"<aside class="side" id="side"><div class="brand"><span class="itile brand-logo">{logo}</span><div class="brand-text"><span class="brand-name" title="{name}">{name}</span><span class="brand-tag">Code report</span></div><button type="button" class="iconbtn" id="menu-close" aria-label="Close sections">{close}</button></div><nav aria-label="Sections"><ul>{links}</ul></nav></aside>"#,
+        logo = icon("languages"),
+        close = icon("close"),
+    )
+}
+
+fn topbar(r: &Report) -> String {
+    format!(
+        r#"<header class="topbar"><button type="button" class="iconbtn" id="menu" aria-label="Open sections" aria-controls="side" aria-expanded="false">{}</button><span class="name">{}</span><span class="sep" aria-hidden="true">/</span><span class="where" id="where">Overview</span></header>"#,
+        icon("menu"),
+        esc(&r.meta.name)
+    )
+}
+
+/// The insights, warnings first, each with its reason and a link to the section that shows it.
+fn look_first(r: &Report) -> String {
+    let body = if r.insights.is_empty() {
+        format!(
+            r#"<p class="empty">{} Nothing stands out in file size, tests, repeated code, complexity, notes, manifests or history.</p>"#,
+            pill("Fine", "ok")
+        )
+    } else {
+        let items: String = r
+            .insights
+            .iter()
+            .map(|i| {
+                let (word, kind) = match i.severity {
+                    Severity::Warn => ("Warning", "warn"),
+                    Severity::Info => ("Note", "data"),
+                };
+                let paths = if i.paths.is_empty() {
+                    String::new()
+                } else {
+                    let items: String = i
+                        .paths
+                        .iter()
+                        .map(|p| format!("<li>{}</li>", path_html(p)))
+                        .collect();
+                    format!(r#"<ul class="paths code">{items}</ul>"#)
+                };
+                let (id, label, _, _) = section_info(i.section);
+                format!(
+                    r##"<li class="insight">{}<div><h4>{}</h4><p>{}</p>{paths}<a class="go" href="#{id}">Open {}{}</a></div></li>"##,
+                    pill(word, kind),
+                    esc(&i.title),
+                    esc(&i.detail),
+                    esc(label),
+                    icon("arrow"),
+                )
+            })
+            .collect();
+        format!(r#"<ul class="insights">{items}</ul>"#)
+    };
+    let count = if r.insights.is_empty() {
+        String::new()
+    } else {
+        plural(r.insights.len() as u64, "finding", "findings")
+    };
+    format!(
+        r#"<div class="card"><div class="card-head"><h3>{}What to look at first</h3><div class="meta">{count}</div></div>{body}</div>"#,
+        itile("first", "amber", false)
     )
 }
 
@@ -411,11 +510,13 @@ fn overview(r: &Report) -> String {
     let d = &r.duplication;
     let tiles = [
         tile(
+            ("lines", "blue"),
             "Code lines",
             &fmt(t.code),
             &format!("of {} lines", fmt(t.lines)),
         ),
         tile(
+            ("files", "slate"),
             "Files",
             &fmt(t.files),
             &if skipped > 0 {
@@ -425,6 +526,7 @@ fn overview(r: &Report) -> String {
             },
         ),
         tile(
+            ("languages", "cyan"),
             "Languages",
             &fmt(r.languages.len() as u64),
             &largest
@@ -432,21 +534,29 @@ fn overview(r: &Report) -> String {
                 .unwrap_or_default(),
         ),
         tile(
+            ("tests", "emerald"),
             "Test code",
             &pct(ratio(tests.test_code, tests.test_code + tests.other_code)),
             &plural(tests.test_files, "test file", "test files"),
         ),
         if d.searched {
             tile(
-                "Duplicated code",
+                ("duplication", "rose"),
+                "Repeated code",
                 &pct(ratio(d.duplicated_lines, d.analysed_lines)),
                 &format!("{} lines", fmt(d.duplicated_lines)),
             )
         } else {
-            tile("Duplicated code", "Off", "turned off with --no-duplicates")
+            tile(
+                ("duplication", "rose"),
+                "Repeated code",
+                "Off",
+                d.reason.as_deref().unwrap_or_default(),
+            )
         },
         match &r.git {
             GitResult::Ok(g) => tile(
+                ("git", "blue"),
                 "Commits",
                 &fmt(g.total_commits),
                 &plural(
@@ -456,9 +566,10 @@ fn overview(r: &Report) -> String {
                 ),
             ),
             GitResult::Skipped(_) => tile(
+                ("todos", "amber"),
                 "TODO and FIXME",
                 &fmt(r.markers.items.len() as u64),
-                "in comments",
+                "notes in comments",
             ),
         },
     ];
@@ -498,17 +609,20 @@ fn overview(r: &Report) -> String {
                 value: Some(fmt(p.value)),
             })
             .collect();
+        let commented = ratio(t.comment, t.code + t.comment);
         format!(
-            r#"{}{}<p class="caption">Code lines have code on them, even with a comment after it. Comment lines hold only comments, and blank lines are empty or only spaces. Together they make up all {} lines.</p>"#,
+            r#"{}{}<p class="caption">Code lines have code on them, even with a comment after it. Comment lines hold only comments, and blank lines are empty or only spaces. Together they make up all {} lines. {} of the lines with code or comments are comments.</p>"#,
             share_bar(&parts, "Lines split into code, comments and blank lines"),
             legend(&items),
-            fmt(t.lines)
+            fmt(t.lines),
+            pct(commented)
         )
     };
 
     format!(
-        r#"<section id="overview" aria-labelledby="overview-h"><h2 id="overview-h" class="sr-only">Overview</h2><div class="stack"><div class="tiles six">{}</div>{}</div></section>"#,
+        r#"<section id="overview" aria-labelledby="overview-h"><h2 id="overview-h" class="sr-only">Overview</h2><div class="stack"><div class="tiles six">{}</div>{}{}</div></section>"#,
         tiles.concat(),
+        look_first(r),
         card("Lines", &lines, &format!("{} lines", fmt(t.lines)))
     )
 }
@@ -581,9 +695,12 @@ fn languages(r: &Report, slot_names: &[&str]) -> String {
             "nowrap",
         )
         .text("Kind", |l| l.category.label().into(), "dim")
-        .num("Files", |l| l.files, None)
-        .num("Code lines", |l| l.code, Some(CODE_HINT))
-        .num("Total lines", |l| l.lines, Some(TOTAL_HINT))
+        .opt()
+        .num("Files", |l| l.files)
+        .opt()
+        .num("Code lines", |l| l.code)
+        .num("Total lines", |l| l.lines)
+        .opt()
         .num_text(
             "Share",
             |l| l.share.unwrap_or(-1.0),
@@ -595,11 +712,13 @@ fn languages(r: &Report, slot_names: &[&str]) -> String {
 
     section(
         "languages",
-        "Languages",
-        "The share counts code lines in programming and markup languages only, so data, config and docs files do not hide the code.",
+        "What the code is written in. The share counts code lines in programming and markup languages only, so data, config and docs files do not hide the code.",
         &card(
             "Share of source code",
-            &format!(r#"{share}<div class="gap"></div>{}"#, scroll(&lang_table)),
+            &format!(
+                r#"{share}<div class="gap"></div>{}<p class="caption">{LINES_CAPTION} <b>Share</b> is the part of all source code lines; data and docs files show a dash.</p>"#,
+                scroll(&lang_table)
+            ),
             &plural(r.languages.len() as u64, "language", "languages"),
         ),
     )
@@ -653,7 +772,7 @@ struct Tree<'a> {
 impl Tree<'_> {
     fn row(depth: usize, name_html: &str, files: u64, code: u64, mix: &str) -> String {
         format!(
-            r#"<tr data-depth="{depth}"{}><td class="name" style="padding-left:{}px">{name_html}</td><td class="num">{}</td><td class="num">{}</td><td>{mix}</td></tr>"#,
+            r#"<tr data-depth="{depth}"{}><td class="name" style="padding-left:{}px">{name_html}</td><td class="num opt">{}</td><td class="num">{}</td><td class="opt">{mix}</td></tr>"#,
             if depth > 1 { " hidden" } else { "" },
             depth * 16,
             fmt(files),
@@ -732,13 +851,12 @@ fn folders(r: &Report, slot_names: &[&'static str]) -> String {
         });
     }
     let table_html = format!(
-        r#"<table id="dir-tree" class="tree wide"><thead><tr><th scope="col">Folder</th><th scope="col" class="num">Files</th><th scope="col" class="num" title="{}">Code lines</th><th scope="col">Language mix</th></tr></thead><tbody>{}</tbody></table>"#,
-        esc(CODE_HINT),
+        r#"<table id="dir-tree" class="tree wide"><thead><tr><th scope="col">Folder</th><th scope="col" class="num opt">Files</th><th scope="col" class="num">Code lines</th><th scope="col" class="opt">Language mix</th></tr></thead><tbody>{}</tbody></table>"#,
         tree.rows.concat()
     );
     let note = if tree.truncated {
         format!(
-            r#"<p class="caption">The tree stops at {} rows. The full tree is in the JSON output (--json).</p>"#,
+            r#"<p class="caption">The tree stops at {} rows. For every folder, use --format xlsx or json.</p>"#,
             fmt(MAX_TREE_ROWS as u64)
         )
     } else {
@@ -751,9 +869,8 @@ fn folders(r: &Report, slot_names: &[&'static str]) -> String {
     };
     section(
         "folders",
-        "Folders",
         &format!(
-            "Sorted by code lines, with the {} largest subfolders of each folder.",
+            "Where the code lives, largest folders first, with the {} largest subfolders of each folder. Select the arrow beside a folder to open it.",
             fmt(MAX_TREE_CHILDREN as u64)
         ),
         &card(
@@ -777,18 +894,30 @@ fn files_section(r: &Report) -> String {
         .iter()
         .map(|l| format!(r#"<option value="{l}">{l}</option>"#, l = esc(l)))
         .collect();
+    let kind_options: String = [
+        Category::Programming,
+        Category::Markup,
+        Category::Data,
+        Category::Docs,
+    ]
+    .iter()
+    .filter(|c| shown.iter().any(|f| f.category == **c))
+    .map(|c| format!(r#"<option value="{l}">{l}</option>"#, l = c.label()))
+    .collect();
     let filters = filter_box(
         "file-table",
         "Filter by path",
         &format!(
-            r#"<select aria-label="Filter files by language"><option value="">All languages</option>{lang_options}</select>"#
+            r#"<select data-attr="data-lang" aria-label="Filter files by language"><option value="">All languages</option>{lang_options}</select><select data-attr="data-kind" aria-label="Filter files by kind"><option value="">All kinds</option>{kind_options}<option value="test">Tests</option></select>"#
         ),
     );
     let all = Table::new(shown)
         .path("File", |f| f.path.clone())
         .text("Language", |f| f.language.into(), "nowrap")
-        .num("Code lines", |f| f.code, Some(CODE_HINT))
-        .num("Total lines", |f| f.lines, Some(TOTAL_HINT))
+        .opt()
+        .num("Code lines", |f| f.code)
+        .num("Total lines", |f| f.lines)
+        .opt()
         .num_text(
             "Complexity",
             |f| f.complexity as f64,
@@ -800,6 +929,7 @@ fn files_section(r: &Report) -> String {
                 }
             },
         )
+        .opt()
         .html(
             "Test",
             |f| {
@@ -811,21 +941,33 @@ fn files_section(r: &Report) -> String {
             },
             "",
         )
+        .opt()
         .id("file-table")
         .sortable()
         .wide()
-        .row_attrs(|f| format!(r#" data-lang="{}""#, esc(f.language)))
+        .row_attrs(|f| {
+            format!(
+                r#" data-lang="{}" data-kind="{}""#,
+                esc(f.language),
+                if f.is_test {
+                    "test"
+                } else {
+                    f.category.label()
+                }
+            )
+        })
         .render();
-    let caption = r#"<p class="caption">Code lines have code on them. Total lines also count comment-only and blank lines. Select a column name to sort by it.</p>"#;
+    let caption = format!(
+        r#"<p class="caption">{LINES_CAPTION} <b>Complexity</b> counts decision points such as if, loops and catch. Select a column name to sort by it.</p>"#
+    );
     let note = cap_note(
         shown.len(),
         r.files.len(),
-        "The largest files are shown. The full list is in the JSON output (--json).",
+        &format!("The largest files are shown. {FULL_FILES}"),
     );
     section(
         "files",
-        "Files",
-        "",
+        "Every counted file, largest first. Filter by path, language or kind to find one.",
         &card(
             "All files",
             &format!("{filters}{}{caption}{note}", scroll(&all)),
@@ -842,16 +984,18 @@ fn complexity_section(r: &Report) -> String {
         scroll_x(
             &Table::new(&c.top[..c.top.len().min(TOP_ROWS)])
                 .path("File", |f| f.path.clone())
-                .num("Complexity", |f| f.complexity, None)
-                .num("Code lines", |f| f.code, Some(CODE_HINT))
+                .num("Complexity", |f| f.complexity)
+                .num("Code lines", |f| f.code)
+                .opt()
                 .num_text(
                     "Per 100 lines",
                     |f| ratio(f.complexity, f.code),
                     |f| js::to_fixed(ratio(f.complexity, f.code) * 100.0, 1),
                 )
+                .opt()
                 .sortable()
                 .render(),
-        )
+        ) + r#"<p class="caption"><b>Per 100 lines</b> is complexity for each 100 code lines, so short, tangled files stand out.</p>"#
     };
     let hotspots = match &r.git {
         GitResult::Skipped(reason) => empty(&format!(
@@ -860,21 +1004,24 @@ fn complexity_section(r: &Report) -> String {
         GitResult::Ok(_) if c.hotspots.is_empty() => {
             empty("No file has both decision points and commits.")
         }
-        GitResult::Ok(_) => scroll_x(
-            &Table::new(&c.hotspots[..c.hotspots.len().min(TOP_ROWS)])
-                .path("File", |h| h.path.clone())
-                .num("Complexity", |h| h.complexity, None)
-                .num("Commits", |h| h.commits, None)
-                .num("Score", |h| h.score, None)
-                .sortable()
-                .render(),
-        ),
+        GitResult::Ok(_) => {
+            scroll_x(
+                &Table::new(&c.hotspots[..c.hotspots.len().min(TOP_ROWS)])
+                    .path("File", |h| h.path.clone())
+                    .num("Complexity", |h| h.complexity)
+                    .opt()
+                    .num("Commits", |h| h.commits)
+                    .opt()
+                    .num("Score", |h| h.score)
+                    .sortable()
+                    .render(),
+            ) + r#"<p class="caption"><b>Score</b> is complexity times commits: complex files that keep changing, where bugs tend to collect.</p>"#
+        }
     };
     section(
         "complexity",
-        "Complexity",
         &format!(
-            "Decision points per file (if, loops, case, catch, &amp;&amp;, ||), estimated from keywords: {} per 1,000 code lines.",
+            "How many paths each file can take: decision points (if, loops, case, catch, &amp;&amp;, ||), counted from keywords. More paths are harder to read and test. This project has {} per 1,000 code lines.",
             esc(&js::to_fixed(c.per1k, 1))
         ),
         &format!(
@@ -890,9 +1037,11 @@ fn tests_section(r: &Report) -> String {
     let share = |x: &TestRow| ratio(x.test_code, x.test_code + x.other_code);
     let rows = Table::new(&t.by_language)
         .text("Language", |x| x.language.into(), "")
-        .num("Test files", |x| x.test_files, None)
-        .num("Test code", |x| x.test_code, None)
-        .num("Other code", |x| x.other_code, None)
+        .num("Test files", |x| x.test_files)
+        .opt()
+        .num("Test code", |x| x.test_code)
+        .num("Other code", |x| x.other_code)
+        .opt()
         .num_text("Test share", share, move |x| pct(share(x)))
         .sortable()
         .render();
@@ -900,11 +1049,11 @@ fn tests_section(r: &Report) -> String {
         empty("No programming files were found.")
     } else {
         scroll(&rows)
+            + r#"<p class="caption"><b>Test code</b> and <b>Other code</b> are code lines. <b>Test share</b> is test code out of all code in that language.</p>"#
     };
     section(
         "tests",
-        "Tests",
-        "Test files are found by path and name, such as test/ folders and *.test.* or *Test.kt files.",
+        "How much of the code is tests. Test files are found by path and name, such as test/ folders and *.test.* or *Test.kt files.",
         &card(
             "Test code by language",
             &body,
@@ -924,8 +1073,8 @@ fn duplication_section(r: &Report) -> String {
     } else {
         scroll(
             &Table::new(groups)
-                .num("Code lines", |g| g.code, None)
-                .num("Copies", |g| g.paths.len() as u64, None)
+                .num("Code lines", |g| g.code)
+                .num("Copies", |g| g.paths.len() as u64)
                 .html(
                     "Files",
                     |g| some_locations(g.paths.iter().map(|p| path_html(p)).collect()),
@@ -935,7 +1084,7 @@ fn duplication_section(r: &Report) -> String {
         ) + &cap_note(
             groups.len(),
             d.identical_groups.len(),
-            "The largest groups are shown. The full list is in the JSON output (--json).",
+            &format!("The largest groups are shown. {FULL_LIST}"),
         )
     };
     let shown_blocks = &d.blocks[..d.blocks.len().min(MAX_DUPLICATE_ROWS)];
@@ -948,34 +1097,39 @@ fn duplication_section(r: &Report) -> String {
         )
     };
     let blocks = if !d.searched {
-        empty("The repeated-block search was turned off with --no-duplicates.")
+        empty(&format!(
+            "The repeated-block search did not run: {}.",
+            d.reason.as_deref().unwrap_or_default()
+        ))
     } else if shown_blocks.is_empty() {
         empty("No repeated blocks.")
     } else {
         scroll(
             &Table::new(shown_blocks)
-                .num("Lines", |b| b.lines, None)
-                .num("Copies", |b| b.locations.len() as u64, None)
+                .num("Lines", |b| b.lines)
+                .num("Copies", |b| b.locations.len() as u64)
                 .html(
                     "Where",
                     move |b| some_locations(b.locations.iter().map(place).collect()),
                     "path code",
                 )
                 .render(),
-        ) + &cap_note(
-            shown_blocks.len(),
-            d.blocks.len(),
-            "The largest blocks are shown. The full list is in the JSON output (--json).",
-        )
+        ) + r#"<p class="caption"><b>Lines</b> is the length of the repeated run, and <b>Copies</b> how many places it appears.</p>"#
+            + &cap_note(
+                shown_blocks.len(),
+                d.blocks.len(),
+                &format!("The largest blocks are shown. {FULL_LIST}"),
+            )
     };
     let sub = if d.searched {
         format!(
-            "Runs of 6 or more matching code lines in programming files: {} of {} compared lines.",
+            "Code that appears in more than one place, where a fix in one copy is easy to miss in the others. Runs of 6 or more matching code lines in programming files: {} of {} compared lines.",
             esc(&pct(ratio(d.duplicated_lines, d.analysed_lines))),
             esc(&fmt(d.analysed_lines))
         )
     } else {
-        "Files with identical content. The repeated-block search was turned off with --no-duplicates.".into()
+        "Files with identical content, where a fix in one copy is easy to miss in the others."
+            .into()
     };
     let blocks_meta = if d.searched {
         plural(d.blocks.len() as u64, "block", "blocks")
@@ -984,7 +1138,6 @@ fn duplication_section(r: &Report) -> String {
     };
     section(
         "duplication",
-        "Duplication",
         &sub,
         &format!(
             r#"<div class="grid2">{}{}</div>"#,
@@ -1020,16 +1173,11 @@ fn markers_section(r: &Report) -> String {
                     .wide()
                     .render(),
             )
-            + &cap_note(
-                shown.len(),
-                m.items.len(),
-                "The full list is in the JSON output (--json).",
-            )
+            + &cap_note(shown.len(), m.items.len(), FULL_LIST)
     };
     section(
         "todos",
-        "TODO and FIXME",
-        "Markers at the start of a comment, or followed by a colon or bracket.",
+        "Notes left in comments: FIXME and HACK mark known problems or shortcuts, TODO and XXX work still to do. A marker counts at the start of a comment, or before a colon or bracket.",
         &card("All markers", &body, &counts),
     )
 }
@@ -1062,7 +1210,8 @@ fn dependencies_section(r: &Report) -> String {
         let mut table = Table::new(&d.manifests)
             .path("Manifest", |x| x.path.clone())
             .text("Ecosystem", |x| x.ecosystem.into(), "")
-            .num("Dependencies", |x| x.count, None);
+            .opt()
+            .num("Dependencies", |x| x.count);
         if has_problem {
             table = table.text("Problem", |x| x.error.clone().unwrap_or_default(), "");
         }
@@ -1076,8 +1225,11 @@ fn dependencies_section(r: &Report) -> String {
             .text("Package", |x| x.name.clone(), "")
             .text("Version", |x| x.version.clone(), "")
             .text("Scope", |x| x.scope.clone(), "")
+            .opt()
             .text("Ecosystem", |x| x.ecosystem.into(), "")
+            .opt()
             .path("Manifest", |x| x.manifest.clone())
+            .opt()
             .id("dep-table")
             .sortable()
             .wide()
@@ -1088,19 +1240,14 @@ fn dependencies_section(r: &Report) -> String {
                 "{}{}{}",
                 filter_box("dep-table", "Filter dependencies", ""),
                 scroll(&all),
-                cap_note(
-                    shown.len(),
-                    d.dependencies.len(),
-                    "The full list is in the JSON output (--json)."
-                )
+                cap_note(shown.len(), d.dependencies.len(), FULL_LIST)
             ),
             &plural(d.dependencies.len() as u64, "dependency", "dependencies"),
         )
     };
     section(
         "dependencies",
-        "Dependencies",
-        "Read from manifest files. Nothing is looked up online, so versions are shown as written.",
+        "What the project builds on, read from manifest files such as package.json, Cargo.toml and build.gradle. Nothing is looked up online, so versions are shown as written.",
         &format!(
             r#"<div class="grid2">{}{}</div>{deps}"#,
             card("Build, package and CI tools", &tools, ""),
@@ -1161,7 +1308,7 @@ fn month_labels(months: &[MonthCount]) -> Vec<MonthLabel> {
 }
 
 /// Contributors are keyed by email in git; the page shows no emails, so one name with several emails is one person here, as in `git shortlog`.
-fn by_name(people: &[Contributor]) -> Vec<Contributor> {
+pub fn by_name(people: &[Contributor]) -> Vec<Contributor> {
     let mut merged: IndexMap<&str, Contributor> = IndexMap::new();
     for c in people {
         match merged.get_mut(c.name.as_str()) {
@@ -1187,21 +1334,33 @@ fn git_section(g: &GitStats) -> String {
     let everyone = by_name(&g.contributors);
     let tiles = [
         tile(
+            ("git", "blue"),
             "Commits",
             &fmt(g.total_commits),
-            &format!("{} in the last 90 days", fmt(g.last90)),
+            &format!(
+                "{} in the last 30 days, {} in 90",
+                fmt(g.last30),
+                fmt(g.last90)
+            ),
         ),
         tile(
+            ("people", "blue"),
             "Contributors",
             &fmt(everyone.len() as u64),
             &format!("{} active in the last 90 days", fmt(g.active_authors90)),
         ),
         tile(
+            ("calendar", "blue"),
             "First commit",
             &date(g.first_commit),
             if limited { "in the analysed range" } else { "" },
         ),
-        tile("Last commit", &date(g.last_commit), ""),
+        tile(
+            ("calendar", "blue"),
+            "Last commit",
+            &date(g.last_commit),
+            "",
+        ),
     ]
     .concat();
     let bins: Vec<Bin> = g
@@ -1221,7 +1380,7 @@ fn git_section(g: &GitStats) -> String {
         r#"<details class="quiet"><summary>Show as a table</summary>{}</details>"#,
         Table::new(&g.monthly)
             .text("Month", |m| m.month.clone(), "")
-            .num("Commits", |m| m.commits, None)
+            .num("Commits", |m| m.commits)
             .render()
     );
     let people = &everyone[..everyone.len().min(TOP_ROWS)];
@@ -1257,22 +1416,21 @@ fn git_section(g: &GitStats) -> String {
     let churn = scroll_x(
         &Table::new(&g.churn[..g.churn.len().min(TOP_ROWS)])
             .path("File", |f| f.path.clone())
-            .num("Commits", |f| f.commits, None)
+            .num("Commits", |f| f.commits)
             .sortable()
             .render(),
-    );
+    ) + r#"<p class="caption">Counted files only, so deleted, generated and skipped files drop out.</p>"#;
     let sub = if limited {
         format!(
-            "The newest {} of {} commits that touch this folder, without merges. Use --git-max-commits 0 to read all of them.",
+            "Who works on the code and how often it changes. Read from the newest {} of {} commits that touch this folder, without merges. Use --git-max-commits 0 to read all of them.",
             fmt(g.commits_analysed),
             fmt(g.total_commits)
         )
     } else {
-        "Every commit that touches this folder, without merges.".into()
+        "Who works on the code and how often it changes. Read from every commit that touches this folder, without merges.".into()
     };
     section(
         "git",
-        "Git",
         &esc(&sub),
         &format!(
             r#"<div class="tiles four">{tiles}</div>{}<div class="grid2">{}{}</div>"#,
@@ -1290,6 +1448,7 @@ fn git_section(g: &GitStats) -> String {
 fn skipped_section(r: &Report) -> String {
     let s = &r.skipped;
     let unrecognised = unrecognised_files(r);
+    let assets = asset_files(r);
     let counts: Vec<String> = [
         (!s.excluded_dirs.is_empty())
             .then(|| plural(s.excluded_dirs.len() as u64, "folder", "folders")),
@@ -1303,6 +1462,12 @@ fn skipped_section(r: &Report) -> String {
             format!(
                 "{} matched by --exclude",
                 plural(s.excluded_files, "file", "files")
+            )
+        }),
+        (assets > 0).then(|| {
+            format!(
+                "{} (images, fonts, media, archives and documents)",
+                plural(assets, "asset", "assets")
             )
         }),
         (unrecognised > 0).then(|| {
@@ -1361,11 +1526,7 @@ fn skipped_section(r: &Report) -> String {
             r#"<div class="fold-part"><h3>{}</h3>{}{}</div>"#,
             esc(title),
             scroll(&table.render()),
-            cap_note(
-                shown,
-                total,
-                "The full list is in the JSON output (--json)."
-            )
+            cap_note(shown, total, FULL_LIST)
         )
     }
     let reason_label = |d: &ExcludedDir| {
@@ -1384,13 +1545,19 @@ fn skipped_section(r: &Report) -> String {
                 .text("Reason", reason_label, ""),
         ),
         part(
+            "Assets",
+            Table::new(&s.assets)
+                .text("Extension", |u| u.extension.clone(), "")
+                .num("Files", |u| u.files),
+        ),
+        part(
             "Unrecognised extensions",
             Table::new(&s.unrecognised)
                 .text("Extension", |u| u.extension.clone(), "")
-                .num("Files", |u| u.files, None),
+                .num("Files", |u| u.files),
         ),
         part(
-            "Generated files",
+            "Generated and vendored files",
             Table::new(&s.generated)
                 .path("File", |g| g.path.clone())
                 .text("Reason", |g| g.reason.into(), ""),
@@ -1418,7 +1585,14 @@ fn skipped_section(r: &Report) -> String {
             r#"<details class="card fold"><summary>Show what was skipped</summary>{parts}</details>"#
         )
     };
-    section("skipped", "Skipped", &esc(&sentence), &body)
+    section(
+        "skipped",
+        &format!(
+            "What was not counted and why, so the numbers above can be trusted. {}",
+            esc(&sentence)
+        ),
+        &body,
+    )
 }
 
 /// Renders the whole report as one self-contained HTML page: inline styles and script, no external resources.
@@ -1434,7 +1608,6 @@ pub fn render_html(r: &Report) -> String {
         GitResult::Ok(stats) => git_section(stats),
         GitResult::Skipped(reason) => section(
             "git",
-            "Git",
             "",
             &card("", &empty(&format!("No git history: {reason}.")), ""),
         ),
@@ -1465,23 +1638,28 @@ pub fn render_html(r: &Report) -> String {
 <style>{STYLES}</style>
 </head>
 <body>
+{sprite}
 <div class="shell">
-{nav}
+{sidebar}
 <div class="canvas">
+{topbar}
 <main>
 {header}
 {body}
-<footer>Made offline by {tool} {version} in {seconds} s. Nothing left this computer.</footer>
+<footer><p><span class="who">Made by Vipul Kumar Jha</span><span class="sep" aria-hidden="true">·</span> <a href="https://github.com/lordarcadius" target="_blank" rel="noopener noreferrer">github.com/lordarcadius</a><span class="sep" aria-hidden="true">·</span> <a href="https://vipuljha.com" target="_blank" rel="noopener noreferrer">vipuljha.com</a></p><p>Made offline by {tool} {version} in {seconds} s. Nothing left this computer.</p></footer>
 </main>
 </div>
 </div>
+<div class="backdrop" id="backdrop" hidden></div>
 <div id="tip" role="tooltip" hidden></div>
 <script>{CLIENT_SCRIPT}</script>
 </body>
 </html>
 "#,
         name = esc(&m.name),
-        nav = nav(r),
+        sprite = sprite(),
+        sidebar = sidebar(r),
+        topbar = topbar(r),
         header = header(r),
         tool = esc(m.tool),
         version = esc(m.version),
@@ -1554,6 +1732,25 @@ mod tests {
     }
 
     #[test]
+    fn lists_each_insight_with_its_reason_and_a_link_to_its_section() {
+        let root = temp_dir();
+        write_tree(root.path(), &[("a.ts", "const a = 1;\n")]);
+        let mut report = analyze_dir(root.path(), |_| {});
+        assert!(render_html(&report).contains("Nothing stands out"));
+        report.insights = vec![crate::types::Insight {
+            severity: Severity::Warn,
+            section: "duplication",
+            title: "12.0% of compared code is repeated".into(),
+            detail: "A fix in one copy is easy to miss.".into(),
+            paths: vec!["src/<x>.ts".into()],
+        }];
+        let html = render_html(&report);
+        assert!(html.contains(r#"<span class="pill warn">Warning</span><div><h4>12.0% of compared code is repeated</h4><p>A fix in one copy is easy to miss.</p>"#));
+        assert!(html.contains("<li>src/<wbr>&lt;x&gt;.ts</li>"));
+        assert!(html.contains(r##"<a class="go" href="#duplication">Open Duplication"##));
+    }
+
+    #[test]
     fn names_the_project_in_the_title_and_the_heading() {
         let (html, name) = render();
         assert!(html.contains(&format!("<title>{name}: code report</title>")));
@@ -1598,9 +1795,27 @@ mod tests {
         assert_eq!(scripts, [CLIENT_SCRIPT]);
     }
 
+    const FOOTER_LINKS: [&str; 2] = [
+        r#"<a href="https://github.com/lordarcadius" target="_blank" rel="noopener noreferrer">github.com/lordarcadius</a>"#,
+        r#"<a href="https://vipuljha.com" target="_blank" rel="noopener noreferrer">vipuljha.com</a>"#,
+    ];
+
+    #[test]
+    fn names_the_maker_with_links_that_load_nothing_until_clicked() {
+        let (html, _) = render();
+        let footer = &html[html.find("<footer>").unwrap()..html.find("</footer>").unwrap()];
+        assert!(footer.contains("Made by Vipul Kumar Jha"));
+        for link in FOOTER_LINKS {
+            assert_eq!(html.matches(link).count(), 1, "{link}");
+        }
+    }
+
     #[test]
     fn loads_nothing_from_the_network() {
-        let (html, _) = render();
+        let (mut html, _) = render();
+        for link in FOOTER_LINKS {
+            html = html.replacen(link, "", 1);
+        }
         assert!(
             !Regex::new(r#"(?i)\b(src|href)\s*=\s*["']?\s*(https?:)?//"#)
                 .unwrap()

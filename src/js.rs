@@ -177,16 +177,18 @@ impl Formatter for JsFormatter {
     }
 }
 
+/// `JSON.stringify(value, null, 2)`, written as it is made.
+pub fn write_pretty<W: io::Write, T: Serialize>(w: W, value: &T) -> io::Result<()> {
+    let mut ser =
+        serde_json::Serializer::with_formatter(w, JsFormatter(PrettyFormatter::with_indent(b"  ")));
+    value.serialize(&mut ser).map_err(io::Error::from)
+}
+
 /// `JSON.stringify(value, null, 2)`.
+#[cfg(test)]
 pub fn stringify_pretty<T: Serialize>(value: &T) -> String {
     let mut out = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(
-        &mut out,
-        JsFormatter(PrettyFormatter::with_indent(b"  ")),
-    );
-    value
-        .serialize(&mut ser)
-        .expect("the report serialises to JSON");
+    write_pretty(&mut out, value).expect("the report serialises to JSON");
     String::from_utf8(out).expect("serde_json writes UTF-8")
 }
 

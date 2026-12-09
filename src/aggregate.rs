@@ -1,22 +1,17 @@
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
+use rayon::prelude::*;
 
+use crate::insights::find_insights;
 use crate::js;
 use crate::types::{
-    Category, CategoryStats, Complexity, Dependencies, DirNode, Duplication, FileStats, GitResult,
-    Hotspot, LanguageStats, Marker, MarkerCounts, Markers, Meta, Report, SizeBin, Skipped, TestRow,
+    Category, Complexity, Dependencies, DirNode, Duplication, FileStats, GitResult, Hotspot,
+    LanguageStats, Marker, MarkerCounts, Markers, Meta, Report, SCHEMA_VERSION, Skipped, TestRow,
     Tests, Totals,
 };
 
-const SIZE_BINS: [(&str, u64); 5] = [
-    ("0-49", 50),
-    ("50-199", 200),
-    ("200-499", 500),
-    ("500-999", 1000),
-    ("1,000+", u64::MAX),
-];
 const TOP_COUNT: usize = 20;
 
 fn language_stats(files: &[FileStats]) -> (Vec<LanguageStats>, u64) {
@@ -30,8 +25,6 @@ fn language_stats(files: &[FileStats]) -> (Vec<LanguageStats>, u64) {
             code: 0,
             comment: 0,
             blank: 0,
-            bytes: 0,
-            complexity: 0,
             share: None,
         });
         s.files += 1;
@@ -39,8 +32,6 @@ fn language_stats(files: &[FileStats]) -> (Vec<LanguageStats>, u64) {
         s.code += f.code;
         s.comment += f.comment;
         s.blank += f.blank;
-        s.bytes += f.bytes;
-        s.complexity += f.complexity;
     }
     let mut languages: Vec<LanguageStats> = map.into_values().collect();
     languages.sort_by(|a, b| {
@@ -64,21 +55,6 @@ fn language_stats(files: &[FileStats]) -> (Vec<LanguageStats>, u64) {
         }
     }
     (languages, source_code)
-}
-
-fn category_stats(files: &[FileStats]) -> Vec<CategoryStats> {
-    Category::ALL
-        .into_iter()
-        .map(|category| {
-            let in_cat = || files.iter().filter(move |f| f.category == category);
-            CategoryStats {
-                category,
-                files: in_cat().count() as u64,
-                lines: in_cat().map(|f| f.lines).sum(),
-                code: in_cat().map(|f| f.code).sum(),
-            }
-        })
-        .collect()
 }
 
 fn dir_node(name: &str, path: &str) -> DirNode {
@@ -219,16 +195,28 @@ pub struct AggregateInput {
     pub dependencies: Dependencies,
     pub git: GitResult,
     pub skipped: Skipped,
+    /// The time the report is made, for "no commits lately".
+    pub now_seconds: i64,
 }
 
-/// Builds the report from per-file results: language, category and directory totals, tests, complexity and hotspots.
+/// Keeps churn only for files counted in this scan, so deleted, generated and skipped paths drop out.
+fn keep_counted_churn(git: &mut GitResult, files: &[FileStats]) {
+    if let GitResult::Ok(stats) = git {
+        let counted: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        stats.churn.retain(|c| counted.contains(c.path.as_str()));
+    }
+}
+
+/// Builds the report from per-file results: language and directory totals, tests, complexity, hotspots and insights.
 pub fn build_report(input: AggregateInput) -> Report {
     let mut files = input.files;
-    files.sort_by(|a, b| {
+    files.par_sort_by(|a, b| {
         b.code
             .cmp(&a.code)
             .then_with(|| js::locale_cmp(&a.path, &b.path))
     });
+    let mut git = input.git;
+    keep_counted_churn(&mut git, &files);
     let (languages, source_code) = language_stats(&files);
     let programming: Vec<&FileStats> = files
         .iter()
@@ -242,64 +230,105 @@ pub fn build_report(input: AggregateInput) -> Report {
         counts.add(m.kind);
     }
     let mut items = input.markers;
-    items.sort_by(|a, b| js::locale_cmp(&a.path, &b.path).then(a.line.cmp(&b.line)));
+    items.par_sort_by(|a, b| js::locale_cmp(&a.path, &b.path).then(a.line.cmp(&b.line)));
 
-    let mut top: Vec<FileStats> = programming.iter().map(|f| (*f).clone()).collect();
-    top.sort_by(|a, b| {
+    let mut top: Vec<&FileStats> = programming
+        .iter()
+        .copied()
+        .filter(|f| f.complexity > 0)
+        .collect();
+    top.par_sort_by(|a, b| {
         b.complexity
             .cmp(&a.complexity)
             .then_with(|| js::locale_cmp(&a.path, &b.path))
     });
-    top.retain(|f| f.complexity > 0);
-    top.truncate(TOP_COUNT);
+    let top: Vec<FileStats> = top.into_iter().take(TOP_COUNT).cloned().collect();
 
-    let mut lower = 0;
-    let size_histogram = SIZE_BINS
-        .iter()
-        .map(|&(label, max)| {
-            let bin = SizeBin {
-                label,
-                files: files
-                    .iter()
-                    .filter(|f| f.code >= lower && f.code < max)
-                    .count() as u64,
-            };
-            lower = max;
-            bin
-        })
-        .collect();
-
-    Report {
+    let mut report = Report {
+        schema_version: SCHEMA_VERSION,
+        insights: Vec::new(),
         totals: Totals {
             files: files.len() as u64,
             lines: files.iter().map(|f| f.lines).sum(),
             code: files.iter().map(|f| f.code).sum(),
             comment: files.iter().map(|f| f.comment).sum(),
             blank: files.iter().map(|f| f.blank).sum(),
-            bytes: files.iter().map(|f| f.bytes).sum(),
         },
         source_code,
         languages,
-        categories: category_stats(&files),
         tree: build_tree(&input.meta.name, &files),
-        size_histogram,
         tests: test_stats(&files),
         complexity: Complexity {
-            total: total_complexity,
             per1k: if programming_code == 0 {
                 0.0
             } else {
                 total_complexity as f64 / programming_code as f64 * 1000.0
             },
             top,
-            hotspots: hotspots(&files, &input.git),
+            hotspots: hotspots(&files, &git),
         },
         files,
         meta: input.meta,
         duplication: input.duplication,
         markers: Markers { counts, items },
         dependencies: input.dependencies,
-        git: input.git,
+        git,
         skipped: input.skipped,
+    };
+    report.insights = find_insights(&report, input.now_seconds);
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{FileChurn, GitStats};
+
+    fn file(path: &str) -> FileStats {
+        FileStats {
+            path: path.into(),
+            language: "TypeScript",
+            category: Category::Programming,
+            lines: 1,
+            code: 1,
+            comment: 0,
+            blank: 0,
+            complexity: 1,
+            is_test: false,
+        }
+    }
+
+    #[test]
+    fn churn_keeps_only_counted_files() {
+        let churn = |path: &str| FileChurn {
+            path: path.into(),
+            commits: 1,
+            added: 1,
+            removed: 0,
+        };
+        let mut git = GitResult::Ok(GitStats {
+            branch: None,
+            commits_analysed: 1,
+            total_commits: 1,
+            limit: 0,
+            first_commit: 0,
+            last_commit: 0,
+            contributors: Vec::new(),
+            monthly: Vec::new(),
+            churn: vec![
+                churn("deleted.ts"),
+                churn("a.ts"),
+                churn("package-lock.json"),
+            ],
+            last30: 0,
+            last90: 0,
+            active_authors90: 0,
+        });
+        keep_counted_churn(&mut git, &[file("a.ts")]);
+        let GitResult::Ok(stats) = git else {
+            unreachable!()
+        };
+        let paths: Vec<&str> = stats.churn.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["a.ts"]);
     }
 }

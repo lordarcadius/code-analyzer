@@ -1,6 +1,6 @@
 [package]
 name = "code-analyzer"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Analyse a folder of source code and write an offline HTML report."
 publish = false
@@ -10,8 +10,10 @@ globset = "0.4.22"
 icu_collator = "2.4.1"
 ignore = "0.4.35"
 indexmap = { version = "2.14.2", features = ["serde"] }
+pdf-writer = "0.15.0"
 rayon = "1.12.0"
 regex = "1.13.2"
+rust_xlsxwriter = { version = "0.105.0", default-features = false, features = ["constant_memory"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = { version = "1.2.3", features = ["preserve_order"] }

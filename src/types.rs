@@ -4,6 +4,9 @@ use indexmap::IndexMap;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
+/// Raised whenever a JSON field is cut, renamed or changes meaning.
+pub const SCHEMA_VERSION: u32 = 2;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Category {
@@ -14,13 +17,6 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 4] = [
-        Category::Programming,
-        Category::Markup,
-        Category::Data,
-        Category::Docs,
-    ];
-
     /// Programming and markup count towards the share of source code.
     pub fn is_source(self) -> bool {
         matches!(self, Category::Programming | Category::Markup)
@@ -80,7 +76,6 @@ pub struct FileStats {
     pub path: String,
     pub language: &'static str,
     pub category: Category,
-    pub bytes: u64,
     pub lines: u64,
     pub code: u64,
     pub comment: u64,
@@ -98,18 +93,8 @@ pub struct LanguageStats {
     pub code: u64,
     pub comment: u64,
     pub blank: u64,
-    pub bytes: u64,
-    pub complexity: u64,
     /// Share of source code lines (programming and markup); None for data and docs.
     pub share: Option<f64>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct CategoryStats {
-    pub category: Category,
-    pub files: u64,
-    pub lines: u64,
-    pub code: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -149,8 +134,9 @@ pub struct Duplication {
     pub duplicated_lines: u64,
     pub blocks: Vec<DuplicateBlock>,
     pub identical_groups: Vec<IdenticalGroup>,
-    /// False when the repeated-block search was turned off with --no-duplicates.
+    /// False when the repeated-block search did not run; `reason` says why.
     pub searched: bool,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -285,7 +271,7 @@ pub struct Generated {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Unrecognised {
+pub struct ExtensionCount {
     pub extension: String,
     pub files: u64,
 }
@@ -301,7 +287,9 @@ pub struct Skipped {
     pub too_large: Vec<TooLarge>,
     pub generated: Vec<Generated>,
     pub unreadable: Vec<String>,
-    pub unrecognised: Vec<Unrecognised>,
+    pub unrecognised: Vec<ExtensionCount>,
+    /// Images, fonts, media and archives: not code, so never counted.
+    pub assets: Vec<ExtensionCount>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -318,6 +306,23 @@ pub struct Meta {
     pub excludes: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Warn,
+    Info,
+}
+
+/// One "look at this first" finding; `section` is the HTML section id it points to.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Insight {
+    pub severity: Severity,
+    pub section: &'static str,
+    pub title: String,
+    pub detail: String,
+    pub paths: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Totals {
     pub files: u64,
@@ -325,13 +330,6 @@ pub struct Totals {
     pub code: u64,
     pub comment: u64,
     pub blank: u64,
-    pub bytes: u64,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct SizeBin {
-    pub label: &'static str,
-    pub files: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -356,7 +354,6 @@ pub struct Tests {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Complexity {
-    pub total: u64,
     pub per1k: f64,
     pub top: Vec<FileStats>,
     pub hotspots: Vec<Hotspot>,
@@ -403,14 +400,14 @@ pub struct Markers {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Report {
+    pub schema_version: u32,
     pub meta: Meta,
+    pub insights: Vec<Insight>,
     pub totals: Totals,
     pub source_code: u64,
     pub languages: Vec<LanguageStats>,
-    pub categories: Vec<CategoryStats>,
     pub tree: DirNode,
     pub files: Vec<FileStats>,
-    pub size_histogram: Vec<SizeBin>,
     pub tests: Tests,
     pub complexity: Complexity,
     pub duplication: Duplication,
