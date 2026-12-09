@@ -1,5 +1,4 @@
-/** Inline browser script: table sorting and filtering, the directory tree toggles, chart tooltips and the current-section mark in the nav. */
-export const CLIENT_SCRIPT = String.raw`
+
 (function () {
   var tip = document.getElementById("tip");
   function place(x, y) {
@@ -105,4 +104,3 @@ export const CLIENT_SCRIPT = String.raw`
     document.querySelectorAll("main section[id]").forEach(function (s) { seen.observe(s); });
   }
 })();
-`;

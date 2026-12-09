@@ -3,67 +3,106 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # A manual run builds and smoke-tests every platform without publishing.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  # Reads the version from Cargo.toml, checks it matches the tag, then runs the format, lint and test checks.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --profile minimal
+      - name: Read the version and check it against the tag
+        id: version
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[0].version')"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "Cargo.toml version is $version, not ${GITHUB_REF_NAME#v}"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  # Tests and builds the binary on a native runner for each platform, then packs it as a release archive.
   build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: darwin-x64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { name: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    env:
+      BIN_DIR: target/${{ matrix.target }}/release
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --profile minimal
+      - run: rustup target add ${{ matrix.target }}
+      - run: cargo test --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Check the binary is static and pack it (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          file "$BIN_DIR/code-analyzer" | tee /dev/stderr | grep -Eq 'static(-pie)? linked'
+          mkdir -p asset
+          tar -czf "asset/code-analyzer-${{ matrix.name }}.tar.gz" -C "$BIN_DIR" code-analyzer
+      - name: Sign the binary ad hoc and pack it (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - "$BIN_DIR/code-analyzer"
+          codesign --verify --strict --verbose=2 "$BIN_DIR/code-analyzer"
+          mkdir -p asset
+          COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "asset/code-analyzer-${{ matrix.name }}.tar.gz" -C "$BIN_DIR" code-analyzer
+      - name: Pack the binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force asset | Out-Null
+          Compress-Archive -Path "$env:BIN_DIR/code-analyzer.exe" -DestinationPath "asset/code-analyzer-${{ matrix.name }}.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: asset-${{ matrix.name }}
+          path: asset/
+          if-no-files-found: error
+
+  # Gathers the archives and both installers, and writes SHA256SUMS for them.
+  package:
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - name: Check that package.json has the tag's version
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          actual="$(jq -r .version package.json)"
-          [ "$actual" = "$version" ] || { echo "package.json version is $actual, not $version"; exit 1; }
-      - run: bun run typecheck
-      - run: bun test
-      - run: bun run build:all
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release
-          path: dist/release/
-          if-no-files-found: error
-
-  # Bun signs the cross-compiled darwin-arm64 build ad hoc, but darwin-x64 keeps a stale signature that no longer matches.
-  sign-macos:
-    needs: build
-    runs-on: macos-latest
-    steps:
       - uses: actions/download-artifact@v8
         with:
-          name: release
+          pattern: asset-*
           path: release
-      - name: Sign the macOS builds ad hoc and refresh SHA256SUMS
+          merge-multiple: true
+      - name: Add the installers and write SHA256SUMS
         run: |
-          set -eu
-          for target in darwin-x64 darwin-arm64; do
-            dir="$RUNNER_TEMP/$target"
-            mkdir -p "$dir"
-            tar -xzf "release/code-analyzer-$target.tar.gz" -C "$dir"
-            codesign --force --sign - "$dir/code-analyzer"
-            codesign --verify --strict --verbose=2 "$dir/code-analyzer"
-            COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "release/code-analyzer-$target.tar.gz" -C "$dir" code-analyzer
-          done
-          "$RUNNER_TEMP/darwin-arm64/code-analyzer" --version
+          cp install.sh install.ps1 release/
           cd release
-          shasum -a 256 code-analyzer-* install.ps1 install.sh > "$RUNNER_TEMP/SHA256SUMS"
-          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          sha256sum code-analyzer-* install.ps1 install.sh > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
-          name: release-signed
+          name: release
           path: release/
           if-no-files-found: error
 
   # Installs through the real installer and runs the binary on each platform before anything is published.
   smoke:
-    needs: sign-macos
+    needs: [check, package]
     strategy:
       fail-fast: false
       matrix:
@@ -71,11 +110,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       CODE_ANALYZER_BASE_URL: http://127.0.0.1:8000
+      EXPECTED_VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: release-signed
+          name: release
           path: release
       - name: Install and run (Linux, macOS)
         if: runner.os != 'Windows'
@@ -85,7 +125,7 @@ jobs:
           curl -fsSL "$CODE_ANALYZER_BASE_URL/install.sh" | sh
           bin="$HOME/.local/bin/code-analyzer"
           version="$("$bin" --version)"
-          [ "$version" = "${GITHUB_REF_NAME#v}" ] || { echo "installed $version, expected ${GITHUB_REF_NAME#v}"; exit 1; }
+          [ "$version" = "$EXPECTED_VERSION" ] || { echo "installed $version, expected $EXPECTED_VERSION"; exit 1; }
           "$bin" test/fixtures/sample -o report.html --json report.json --no-git
           grep -q '"name": "sample"' report.json
       - name: Install and run (Windows)
@@ -96,18 +136,20 @@ jobs:
           Start-Sleep -Seconds 2
           irm "$env:CODE_ANALYZER_BASE_URL/install.ps1" | iex
           $version = code-analyzer --version
-          if ($version -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw "installed $version, expected $env:GITHUB_REF_NAME" }
+          if ($version -ne $env:EXPECTED_VERSION) { throw "installed $version, expected $env:EXPECTED_VERSION" }
           code-analyzer test/fixtures/sample -o report.html --json report.json --no-git
           if ($LASTEXITCODE -ne 0) { throw "code-analyzer exited with $LASTEXITCODE" }
           if (-not (Select-String -Quiet -Path report.json -Pattern '"name": "sample"')) { throw 'report.json does not describe the sample project' }
 
+  # Publishes the tested files as a GitHub release; only a tag push gets here.
   publish:
+    if: github.ref_type == 'tag'
     needs: smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: release-signed
+          name: release
           path: release
       - name: Publish the release
         env:

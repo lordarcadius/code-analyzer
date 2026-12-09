@@ -1,0 +1,3 @@
+# A fresh Windows may lack the Visual C++ runtime DLLs, so link it into the binary.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
