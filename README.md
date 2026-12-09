@@ -64,33 +64,32 @@ The report holds file paths and author names, but no email addresses (the `--jso
 
 ## Development
 
-You need [Bun](https://bun.sh) 1.4 or later. Its installer puts it at `~/.bun/bin/bun`; if your shell cannot find `bun`, add `~/.bun/bin` to your `PATH` or call it by that full path.
+You need [Rust](https://rustup.rs). `rust-toolchain.toml` names the toolchain (stable, with clippy and rustfmt); run `rustup toolchain install` in this folder to get it. The installer puts `cargo` at `~/.cargo/bin/cargo`; if your shell cannot find `cargo`, add `~/.cargo/bin` to your `PATH` or call it by that full path.
 
 Run from source, without installing:
 
 ```bash
-bun install
-bun run src/cli.ts ~/code/my-app                    # or: bun run dev ~/code/my-app
-cd ~/code/my-app && bun run /path/to/code-analyzer/src/cli.ts
-bun --watch run src/cli.ts ~/code/my-app --no-open  # rerun on every save, then reload the browser tab
+cargo run -- ~/code/my-app
+cd ~/code/my-app && cargo run --manifest-path /path/to/code-analyzer/Cargo.toml
 ```
 
 Check and build:
 
 ```bash
-bun test                # tests, including the compiled binary and install.sh
-bun test --watch        # rerun the tests on every save
-bun run typecheck
-bun run build           # dist/code-analyzer for this machine
-./dist/code-analyzer ~/code/my-app
-bun run build:all       # every system, plus the release files in dist/release/
+cargo test                                 # tests, including the binary and install.sh
+cargo clippy --all-targets -- -D warnings
+cargo fmt                                  # CI runs cargo fmt --check
+cargo build --release                      # target/release/code-analyzer for this machine
+./target/release/code-analyzer ~/code/my-app
 ```
+
+The Linux release builds are static musl binaries. To build one: `rustup target add x86_64-unknown-linux-musl`, then `cargo build --release --target x86_64-unknown-linux-musl`.
 
 ## Releasing
 
-1. Set the new `version` in `package.json` and commit it.
+1. Set the new `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` takes it, and commit both files.
 2. Tag the commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
-The `release` workflow checks the tag against `package.json`, runs the tests, builds every system, signs the macOS builds, installs each build with the real installer, and then publishes the GitHub release.
+The `release` workflow checks the tag against `Cargo.toml`, runs the format, lint and test checks, builds and tests each system on its own runner, signs the macOS builds ad hoc, installs each build with the real installer, and then publishes the GitHub release.
 
-The macOS builds are signed ad hoc with `codesign` on a Mac runner, because the Intel build cross-compiled on Linux keeps a signature that no longer matches the file. So the macOS archives from CI differ from a local `bun run build:all`.
+To try all of it without publishing, run the workflow by hand: `gh workflow run release.yml --ref <branch>`, or **Run workflow** on the Actions tab. That run stops before the publish step.
