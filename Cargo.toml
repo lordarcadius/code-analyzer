@@ -1,6 +1,6 @@
 [package]
 name = "code-analyzer"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Analyse a folder of source code and write an offline HTML report."
 publish = false
