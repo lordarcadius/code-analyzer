@@ -15,6 +15,7 @@ mod types;
 
 use std::collections::VecDeque;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -138,7 +139,8 @@ struct OptionToken {
 
 enum Token {
     Option(OptionToken),
-    Positional(String),
+    /// The index of the argument.
+    Positional(usize),
 }
 
 /// Splits arguments the way `util.parseArgs` in Bun does.
@@ -146,18 +148,18 @@ enum Token {
 /// - Letters of a short group report their bare letter in errors.
 fn tokenize(args: &[String]) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let mut rest: VecDeque<String> = args.iter().cloned().collect();
-    while let Some(arg) = rest.pop_front() {
+    let mut rest: VecDeque<(usize, String)> = args.iter().cloned().enumerate().collect();
+    while let Some((index, arg)) = rest.pop_front() {
         let chars: Vec<char> = arg.chars().collect();
         let short_like = chars.len() >= 2 && chars[0] == '-' && chars[1] != '-';
         if arg == "--" {
-            tokens.extend(rest.drain(..).map(Token::Positional));
+            tokens.extend(rest.drain(..).map(|(i, _)| Token::Positional(i)));
             break;
         }
         if short_like && chars.len() == 2 {
             let name = long_for_short(chars[1]);
             let value = if takes_value(&name) {
-                rest.pop_front()
+                rest.pop_front().map(|(_, v)| v)
             } else {
                 None
             };
@@ -180,7 +182,7 @@ fn tokenize(args: &[String]) -> Vec<Token> {
                     break;
                 }
                 let value = if takes_value(&name) {
-                    rest.pop_front()
+                    rest.pop_front().map(|(_, v)| v)
                 } else {
                     None
                 };
@@ -203,7 +205,7 @@ fn tokenize(args: &[String]) -> Vec<Token> {
                 None => {
                     let name = arg[2..].to_string();
                     let value = if takes_value(&name) {
-                        rest.pop_front()
+                        rest.pop_front().map(|(_, v)| v)
                     } else {
                         None
                     };
@@ -225,7 +227,7 @@ fn tokenize(args: &[String]) -> Vec<Token> {
                 }
             }
         } else {
-            tokens.push(Token::Positional(arg));
+            tokens.push(Token::Positional(index));
         }
     }
     tokens
@@ -285,7 +287,7 @@ fn check(token: &OptionToken) -> Result<&'static OptionSpec, String> {
 }
 
 struct RunOptions {
-    folder: String,
+    folder: OsString,
     output: Option<String>,
     json: Option<String>,
     open: bool,
@@ -313,13 +315,18 @@ fn positive_int(value: Option<&str>, fallback: u64, flag: &str) -> Result<u64, S
     }
 }
 
-fn parse(args: &[String], stdout_is_tty: bool) -> Result<Cli, String> {
+/// Options are read from the lossy UTF-8 form; the folder keeps its exact bytes.
+fn parse(args: &[OsString], stdout_is_tty: bool) -> Result<Cli, String> {
+    let lossy: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     let mut values = Values::default();
     let mut positionals = Vec::new();
-    for token in tokenize(args) {
+    for token in tokenize(&lossy) {
         let token = match token {
-            Token::Positional(p) => {
-                positionals.push(p);
+            Token::Positional(index) => {
+                positionals.push(args[index].clone());
                 continue;
             }
             Token::Option(t) => t,
@@ -372,7 +379,7 @@ fn write_file(path: &Path, contents: &str) -> io::Result<()> {
         .map_err(|err| js::path_error(err, "open", path))
 }
 
-fn run(args: &[String]) -> Result<u8, Box<dyn Error>> {
+fn run(args: &[OsString]) -> Result<u8, Box<dyn Error>> {
     let opts = match parse(args, io::stdout().is_terminal()) {
         Err(message) => {
             eprintln!("code-analyzer: {message}\n\n{USAGE}");
@@ -482,10 +489,7 @@ fn run(args: &[String]) -> Result<u8, Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(&args) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
@@ -500,10 +504,7 @@ mod tests {
     use super::*;
 
     fn parse_args(args: &[&str]) -> Result<Cli, String> {
-        parse(
-            &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-            false,
-        )
+        parse(&args.iter().map(OsString::from).collect::<Vec<_>>(), false)
     }
 
     fn error(args: &[&str]) -> String {
@@ -628,5 +629,22 @@ mod tests {
             parse_args(&["--version", "a", "b"]),
             Ok(Cli::Version)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_the_exact_bytes_of_a_folder_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let folder = OsString::from_vec(b"p\xff".to_vec());
+        let exclude = OsString::from_vec(b"x\xfe".to_vec());
+        for args in [
+            vec!["--exclude".into(), exclude, folder.clone()],
+            vec!["--".into(), folder.clone()],
+        ] {
+            match parse(&args, false) {
+                Ok(Cli::Run(opts)) => assert_eq!(opts.folder, folder),
+                _ => panic!("{args:?} did not ask for a run"),
+            }
+        }
     }
 }

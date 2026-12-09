@@ -148,10 +148,77 @@ fn is_ignored(levels: &[IgnoreLevel], rel: &str, is_dir: bool) -> bool {
     ignored
 }
 
+/// End of the globset character class opening at `open`, or `None` when it is unclosed.
+fn class_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    if matches!(chars.get(i), Some('!' | '^')) {
+        i += 1;
+    }
+    let first = i;
+    while i < chars.len() {
+        match chars[i] {
+            ']' if i > first => return Some(i),
+            '[' if chars.get(i + 1) == Some(&':') => {
+                let name = chars[i + 2..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_lowercase())
+                    .count();
+                let close = i + 2 + name;
+                if name <= 8 && chars.get(close) == Some(&':') && chars.get(close + 1) == Some(&']')
+                {
+                    i = close + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Escapes `{` and `}` outside character classes: git and the `ignore` npm package read them literally, globset as alternation.
+fn literal_braces(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                let end = (i + 2).min(chars.len());
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            '[' => match class_end(&chars, i) {
+                Some(end) => {
+                    out.extend(&chars[i..=end]);
+                    i = end;
+                }
+                None => out.push('['),
+            },
+            c @ ('{' | '}') => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parses a `.gitignore` as the `ignore` npm package does.
+/// - Braces are literal, and matching ignores case.
+/// - A line with an unclosed `[` matches nothing.
 fn parse_gitignore(text: &str) -> Gitignore {
     let mut builder = GitignoreBuilder::new(".");
+    builder
+        .case_insensitive(true)
+        .expect("setting case sensitivity cannot fail")
+        .allow_unclosed_class(false);
     for line in text.split('\n') {
-        let _ = builder.add_line(None, line.strip_suffix('\r').unwrap_or(line));
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let _ = builder.add_line(None, &literal_braces(line));
     }
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
@@ -172,7 +239,13 @@ impl Walker<'_> {
     fn visit(&mut self, abs_dir: &Path, rel_dir: &str) -> io::Result<()> {
         let listed = fs::read_dir(abs_dir).and_then(|dir| {
             dir.map(|e| {
-                e.and_then(|e| Ok((e.file_name().to_string_lossy().into_owned(), e.file_type()?)))
+                e.and_then(|e| {
+                    Ok((
+                        e.file_name().to_string_lossy().into_owned(),
+                        e.path(),
+                        e.file_type()?,
+                    ))
+                })
             })
             .collect::<io::Result<Vec<_>>>()
         });
@@ -189,7 +262,7 @@ impl Walker<'_> {
         let pushed = self.use_gitignore
             && entries
                 .iter()
-                .any(|(name, t)| name == ".gitignore" && t.is_file());
+                .any(|(name, _, t)| name == ".gitignore" && t.is_file());
         if pushed {
             let path = abs_dir.join(".gitignore");
             let text = js::decode_text(
@@ -201,13 +274,12 @@ impl Walker<'_> {
             });
         }
 
-        for (name, file_type) in entries {
+        for (name, abs, file_type) in entries {
             let rel = if rel_dir.is_empty() {
                 name.clone()
             } else {
                 format!("{rel_dir}/{name}")
             };
-            let abs = abs_dir.join(&name);
             if file_type.is_symlink() {
                 self.result.symlinks += 1;
             } else if file_type.is_dir() {
@@ -368,6 +440,107 @@ mod tests {
         let r = files(root.path(), true, &[], &[]);
         assert_eq!(rels(&r), [".gitignore", "b.ts", "sub/.gitignore"]);
         assert_eq!(r.gitignored_files, 1);
+    }
+
+    #[test]
+    fn escapes_gitignore_braces_outside_classes() {
+        for (line, escaped) in [
+            ("*.{log,ts}", r"*.\{log,ts\}"),
+            ("lit}", r"lit\}"),
+            (r"\{a\}", r"\{a\}"),
+            ("[{}]x", "[{}]x"),
+            ("[]{]", "[]{]"),
+            ("[!{]", "[!{]"),
+            ("[[:alpha:]{]", "[[:alpha:]{]"),
+            ("[{", r"[\{"),
+            ("a[b{", r"a[b\{"),
+            (r"a\", r"a\"),
+        ] {
+            assert_eq!(literal_braces(line), escaped, "{line}");
+        }
+    }
+
+    #[test]
+    fn gitignore_braces_match_literally() {
+        let root = temp_dir();
+        write_tree(
+            root.path(),
+            &[
+                (
+                    ".gitignore",
+                    "*.{log,ts}\n{a,b}/**\nlit{1}.ts\n[{]x.ts\n\\{y\\}.ts\n",
+                ),
+                ("a.ts", "a"),
+                ("a/y.ts", "y"),
+                ("b/z.ts", "z"),
+                ("x.{log,ts}", "x"),
+                ("lit{1}.ts", "l"),
+                ("{x.ts", "x"),
+                ("{y}.ts", "y"),
+                ("{a,b}/c.ts", "c"),
+            ],
+        );
+        let r = files(root.path(), true, &[], &[]);
+        assert_eq!(rels(&r), [".gitignore", "a/y.ts", "a.ts", "b/z.ts"]);
+        assert_eq!(r.gitignored_files, 5);
+    }
+
+    #[test]
+    fn a_gitignore_line_with_an_unclosed_class_matches_nothing() {
+        let root = temp_dir();
+        write_tree(
+            root.path(),
+            &[
+                (".gitignore", "[abc\n[{\nx[]y\n"),
+                ("[abc", "a"),
+                ("[{", "b"),
+                ("x[]y", "c"),
+            ],
+        );
+        let r = files(root.path(), true, &[], &[]);
+        assert_eq!(rels(&r), [".gitignore", "[abc", "[{", "x[]y"]);
+        assert_eq!(r.gitignored_files, 0);
+    }
+
+    #[test]
+    fn gitignore_matching_ignores_case() {
+        let root = temp_dir();
+        write_tree(
+            root.path(),
+            &[
+                (".gitignore", "build/\nsecret.ts\n"),
+                ("Build/x.ts", "x"),
+                ("Secret.ts", "s"),
+                ("keep.ts", "k"),
+            ],
+        );
+        let r = files(root.path(), true, &[], &[]);
+        assert_eq!(rels(&r), [".gitignore", "keep.ts"]);
+        assert_eq!(
+            r.excluded_dirs,
+            [ExcludedDir {
+                path: "Build".into(),
+                reason: ExcludeReason::Gitignore
+            }]
+        );
+        assert_eq!(r.gitignored_files, 1);
+    }
+
+    // macOS file systems refuse names that are not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn reads_files_whose_names_are_not_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let root = temp_dir();
+        let dir = root.path().join(OsStr::from_bytes(b"d\xfe"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("b.ts"), "b").unwrap();
+        fs::write(root.path().join(OsStr::from_bytes(b"f\xfd.ts")), "f").unwrap();
+        let r = files(root.path(), true, &[], &[]);
+        assert_eq!(rels(&r), ["d\u{FFFD}/b.ts", "f\u{FFFD}.ts"]);
+        assert!(r.unreadable.is_empty());
+        assert!(r.files.iter().all(|f| f.abs.is_file()));
     }
 
     #[test]

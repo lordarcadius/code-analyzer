@@ -256,7 +256,11 @@ static URL_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z+]+://").u
 fn parse_requirements(text: &str) -> ParseResult {
     Ok(text
         .split('\n')
-        .map(|l| REQUIREMENT_COMMENT.replace(l, "").into_owned())
+        .map(|l| {
+            REQUIREMENT_COMMENT
+                .replace(l.strip_suffix('\r').unwrap_or(l), "")
+                .into_owned()
+        })
         .filter_map(|l| {
             let l = js::trim(&l);
             if l.is_empty() || l.starts_with('-') || URL_LINE.is_match(l) {
@@ -424,6 +428,15 @@ fn parse_gradle(text: &str) -> ParseResult {
     Ok(out)
 }
 
+/// A Gradle rich version such as `{ strictly = "1.0" }`, shown by its strongest constraint.
+fn rich_version(v: &Val) -> String {
+    ["strictly", "require", "prefer"]
+        .into_iter()
+        .find_map(|key| v.get_str(key))
+        .unwrap_or("")
+        .into()
+}
+
 fn parse_version_catalog(text: &str) -> ParseResult {
     let doc = parse_toml(text)?;
     let versions = doc.get("versions");
@@ -431,10 +444,12 @@ fn parse_version_catalog(text: &str) -> ParseResult {
         match v {
             Some(Val::Str(s)) => s.clone(),
             Some(v @ Val::Obj(_)) => match v.get_str("ref") {
-                Some(r) => versions
-                    .and_then(|vs| vs.get(r))
-                    .map_or_else(|| r.to_string(), Val::js_string),
-                None => String::new(),
+                Some(r) => match versions.and_then(|vs| vs.get(r)) {
+                    Some(rich @ Val::Obj(_)) => rich_version(rich),
+                    Some(other) => other.js_string(),
+                    None => r.to_string(),
+                },
+                None => rich_version(v),
             },
             _ => String::new(),
         }
@@ -963,6 +978,36 @@ mod tests {
     }
 
     #[test]
+    fn strips_comments_from_requirements_with_crlf_endings() {
+        let r = read(&[(
+            "requirements.txt",
+            "# tools\r\nrequests>=2 # c\r\nrich==13.7.0\r\n",
+        )]);
+        assert_eq!(
+            of(&r, "requirements.txt"),
+            [["requests", ">=2", "prod"], ["rich", "==13.7.0", "prod"]]
+        );
+    }
+
+    #[test]
+    fn shows_gradle_rich_versions_by_their_strongest_constraint() {
+        let r = read(&[(
+            "gradle/libs.versions.toml",
+            "[versions]\ns = { strictly = \"1.0\", prefer = \"1.1\" }\nr = { require = \"2.0\", prefer = \"2.1\" }\np = { prefer = \"3.0\" }\nx = { reject = [\"4.0\"] }\n[libraries]\nls = { module = \"g:s\", version.ref = \"s\" }\nlr = { module = \"g:r\", version.ref = \"r\" }\nlp = { module = \"g:p\", version.ref = \"p\" }\nlx = { module = \"g:x\", version.ref = \"x\" }\nli = { module = \"g:i\", version = { strictly = \"5.0\" } }\n",
+        )]);
+        assert_eq!(
+            of(&r, "gradle/libs.versions.toml"),
+            [
+                ["g:s", "1.0", "library"],
+                ["g:r", "2.0", "library"],
+                ["g:p", "3.0", "library"],
+                ["g:x", "", "library"],
+                ["g:i", "5.0", "library"],
+            ]
+        );
+    }
+
+    #[test]
     fn detects_build_package_and_ci_tools() {
         let r = read(MANIFESTS);
         let tools: Vec<&str> = r.tooling.iter().map(|t| t.name).collect();
@@ -1026,7 +1071,7 @@ mod tests {
             of(&r, "gradle/libs.versions.toml"),
             [
                 ["g:undefined", "", "library"],
-                ["5:l4", "[object Object]", "library"],
+                ["5:l4", "1", "library"],
                 [":l5", "1,x", "library"],
                 [":l6", "2024-01-02T03:04:05Z", "library"],
                 [":l8", "zz", "library"],
